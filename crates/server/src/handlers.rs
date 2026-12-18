@@ -272,6 +272,7 @@ async fn observability_middleware(
             &method,
             &path,
             status,
+            state.hardening.audit_max_entries,
         )
         .await
         {
@@ -334,9 +335,58 @@ async fn list_audit_handler(
             .min(1000) as i64,
         None => 100,
     };
+    let offset = match param(&pairs, "offset") {
+        Some(value) => value.parse::<u32>().ok().ok_or_else(|| {
+            ApiError::validation_field(
+                "offset",
+                "invalid_offset",
+                "offset must be a non-negative integer",
+            )
+        })? as i64,
+        None => 0,
+    };
+    let method = match param(&pairs, "method") {
+        Some(value) if !value.trim().is_empty() => Some(value.trim().to_ascii_uppercase()),
+        _ => None,
+    };
+    let path = param(&pairs, "path")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let request_id = param(&pairs, "request_id")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let status = match param(&pairs, "status") {
+        Some(value) => Some(
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|code| (100..=599).contains(code))
+                .ok_or_else(|| {
+                    ApiError::validation_field(
+                        "status",
+                        "invalid_status",
+                        "status must be an HTTP status code between 100 and 599",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let since = parse_audit_time(&pairs, "since")?;
+    let until = parse_audit_time(&pairs, "until")?;
+    let filter = db::AuditFilter {
+        limit,
+        offset,
+        method,
+        path,
+        status,
+        request_id,
+        since,
+        until,
+    };
     let guard = state.db.lock().await;
-    let entries = db::list_audit(&guard, &profile, limit).await?;
+    let (entries, total) = db::list_audit(&guard, &profile, &filter).await?;
     let response = AuditLogResponse {
+        total,
         entries: entries
             .into_iter()
             .map(|entry| AuditEntry {
@@ -350,6 +400,22 @@ async fn list_audit_handler(
             .collect(),
     };
     Ok(json_response(StatusCode::OK, &response, None))
+}
+
+fn parse_audit_time(pairs: &[(String, String)], field: &str) -> Result<Option<String>, ApiError> {
+    let Some(value) = param(pairs, field).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+        ApiError::validation_field(
+            field,
+            "invalid_timestamp",
+            format!("{field} must be an RFC 3339 timestamp"),
+        )
+    })?;
+    Ok(Some(taskpacifist_core::format_utc(
+        parsed.with_timezone(&chrono::Utc),
+    )))
 }
 
 async fn hook_feedback_middleware(request: Request, next: Next) -> Response {

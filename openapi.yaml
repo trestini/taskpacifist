@@ -94,7 +94,7 @@ paths:
       tags: [Operations]
       operationId: listAuditLog
       summary: List recent audit entries
-      description: Returns persisted audit records for mutating requests made by the authenticated profile, most recent first. Hook session endpoints are not audited; replayed idempotent responses are not audited again.
+      description: Returns persisted audit records for mutating requests made by the authenticated profile, most recent first. Hook session endpoints are not audited; replayed idempotent responses are not audited again. Entries beyond the per-profile retention limit are pruned as new records are written.
       parameters:
         - name: limit
           in: query
@@ -105,6 +105,54 @@ paths:
             minimum: 1
             maximum: 1000
             default: 100
+        - name: offset
+          in: query
+          required: false
+          description: Number of matching entries to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: method
+          in: query
+          required: false
+          description: Filter by HTTP method (case-insensitive).
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: false
+          description: Filter by exact request path.
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          description: Filter by response HTTP status code.
+          schema:
+            type: integer
+            minimum: 100
+            maximum: 599
+        - name: request_id
+          in: query
+          required: false
+          description: Filter by X-Request-Id.
+          schema:
+            type: string
+        - name: since
+          in: query
+          required: false
+          description: Lower bound timestamp (RFC 3339, inclusive).
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          required: false
+          description: Upper bound timestamp (RFC 3339, inclusive).
+          schema:
+            type: string
+            format: date-time
       responses:
         '200':
           description: Audit entries
@@ -2600,8 +2648,11 @@ components:
           type: integer
     AuditLogResponse:
       type: object
-      required: [entries]
+      required: [total, entries]
       properties:
+        total:
+          type: integer
+          description: Number of entries matching the filters before pagination.
         entries:
           type: array
           items:

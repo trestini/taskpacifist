@@ -1699,3 +1699,162 @@ async fn load_test_concurrent_mixed_requests() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["entries"].as_array().unwrap().len(), 40);
 }
+
+#[tokio::test]
+async fn hook_timeout_aborts_mutation() {
+    let dir = std::env::temp_dir().join(format!(
+        "taskpacifist-hook-timeout-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("on-add.01.py");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsleep 5\nprintf '{\"description\":\"slow\"}\\n'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let app = test_app_with_hardening(HardeningConfig {
+        hook_timeout_ms: 50,
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let (status, headers, _) = send(&app, "GET", "/v1/config", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+    let location = format!("{}", dir.display());
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        "/v1/config",
+        Some(json!({"set": {"hooks.location": location}})),
+        &[("if-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let started = std::time::Instant::now();
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({"description": "Should not be created"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let problem = json_body(&body);
+    assert_eq!(problem["code"], "hook_error");
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("timed out after 50 ms"),
+        "{problem}"
+    );
+
+    let (status, _, body) = send(&app, "GET", "/v1/tasks", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["total"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_log_retention_filters_and_pagination() {
+    let app = test_app_with_hardening(HardeningConfig {
+        audit_max_entries: 3,
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    for i in 0..5 {
+        let request_id = format!("audit-r{i}");
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            "/v1/tasks",
+            Some(json!({"description": format!("Audit {i}")})),
+            &[("x-request-id", &request_id)],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=10", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let audit = json_body(&body);
+    assert_eq!(audit["total"], 3);
+    let entries = audit["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let ids: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["audit-r4", "audit-r3", "audit-r2"]);
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/v1/audit?limit=1&offset=1&method=post&status=201&path=%2Fv1%2Ftasks",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let filtered = json_body(&body);
+    assert_eq!(filtered["total"], 3);
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["entries"][0]["request_id"], "audit-r3");
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/v1/audit?request_id=audit-r4&since=2000-01-01T00%3A00%3A00Z&until=2999-01-01T00%3A00%3A00Z",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let by_request = json_body(&body);
+    assert_eq!(by_request["total"], 1);
+    assert_eq!(by_request["entries"][0]["request_id"], "audit-r4");
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/v1/audit?until=2000-01-01T00%3A00%3A00Z",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["total"], 0);
+
+    let (status, _, body) = send(&app, "GET", "/v1/audit?status=999", None, &[]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json_body(&body)["code"], "validation_failed");
+    let (status, _, _) = send(&app, "GET", "/v1/audit?since=not-a-time", None, &[]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

@@ -52,6 +52,7 @@ Server environment variables:
 | `TASKPACIFIST_RATE_LIMIT_RPS` | `100` | Per-principal token refill rate (`0` disables rate limiting) |
 | `TASKPACIFIST_RATE_LIMIT_BURST` | `200` | Per-principal token bucket size |
 | `TASKPACIFIST_AUDIT` | `on` | Persist mutating requests to the audit log |
+| `TASKPACIFIST_AUDIT_MAX_ENTRIES` | `10000` | Per-profile audit entries retained (`0` disables pruning) |
 | `TASKPACIFIST_HOOK_TIMEOUT_MS` | `30000` | Per-hook execution timeout (`0` disables) |
 | `TASKPACIFIST_HOOK_SESSION_TTL_SECS` | `300` | Idle hook session lifetime before garbage collection |
 | `TASKPACIFIST_HOOK_MAX_SESSIONS` | `1024` | Upper bound of live hook sessions (oldest evicted first) |

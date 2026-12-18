@@ -657,6 +657,7 @@ pub async fn record_audit(
     method: &str,
     path: &str,
     status: u16,
+    max_entries: usize,
 ) -> Result<(), ApiError> {
     let id = Uuid::new_v4().to_string();
     let status_text = status.to_string();
@@ -673,21 +674,76 @@ pub async fn record_audit(
         ],
     )
     .await?;
+    if max_entries > 0 {
+        let max_text = max_entries.to_string();
+        conn.execute(
+            "DELETE FROM audit_log WHERE profile = ?1 AND rowid NOT IN (SELECT rowid FROM audit_log WHERE profile = ?1 ORDER BY rowid DESC LIMIT ?2)",
+            [profile, max_text.as_str()],
+        )
+        .await?;
+    }
     Ok(())
+}
+
+pub struct AuditFilter {
+    pub limit: i64,
+    pub offset: i64,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub status: Option<u16>,
+    pub request_id: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
 }
 
 pub async fn list_audit(
     conn: &Connection,
     profile: &str,
-    limit: i64,
-) -> Result<Vec<StoredAuditEntry>, ApiError> {
-    let limit_text = limit.to_string();
-    let mut rows = conn
-        .query(
-            "SELECT id, timestamp, request_id, method, path, status FROM audit_log WHERE profile = ?1 ORDER BY rowid DESC LIMIT ?2",
-            [profile, limit_text.as_str()],
-        )
+    filter: &AuditFilter,
+) -> Result<(Vec<StoredAuditEntry>, u64), ApiError> {
+    let mut conditions = vec!["profile = ?1".to_string()];
+    let mut params = vec![Value::Text(profile.to_string())];
+    if let Some(method) = &filter.method {
+        params.push(Value::Text(method.clone()));
+        conditions.push(format!("method = ?{}", params.len()));
+    }
+    if let Some(path) = &filter.path {
+        params.push(Value::Text(path.clone()));
+        conditions.push(format!("path = ?{}", params.len()));
+    }
+    if let Some(status) = filter.status {
+        params.push(Value::Integer(status as i64));
+        conditions.push(format!("status = ?{}", params.len()));
+    }
+    if let Some(request_id) = &filter.request_id {
+        params.push(Value::Text(request_id.clone()));
+        conditions.push(format!("request_id = ?{}", params.len()));
+    }
+    if let Some(since) = &filter.since {
+        params.push(Value::Text(since.clone()));
+        conditions.push(format!("timestamp >= ?{}", params.len()));
+    }
+    if let Some(until) = &filter.until {
+        params.push(Value::Text(until.clone()));
+        conditions.push(format!("timestamp <= ?{}", params.len()));
+    }
+    let where_clause = conditions.join(" AND ");
+    let count_sql = format!("SELECT COUNT(*) FROM audit_log WHERE {where_clause}");
+    let mut count_rows = conn
+        .query(&count_sql, params_from_iter(params.clone()))
         .await?;
+    let total = match count_rows.next().await? {
+        Some(row) => row_int(&row, 0)?.max(0) as u64,
+        None => 0,
+    };
+    let limit_param = params.len() + 1;
+    let offset_param = params.len() + 2;
+    let sql = format!(
+        "SELECT id, timestamp, request_id, method, path, status FROM audit_log WHERE {where_clause} ORDER BY rowid DESC LIMIT ?{limit_param} OFFSET ?{offset_param}"
+    );
+    params.push(Value::Integer(filter.limit));
+    params.push(Value::Integer(filter.offset));
+    let mut rows = conn.query(&sql, params_from_iter(params)).await?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next().await? {
         entries.push(StoredAuditEntry {
@@ -699,7 +755,7 @@ pub async fn list_audit(
             status: row_int(&row, 5)? as u16,
         });
     }
-    Ok(entries)
+    Ok((entries, total))
 }
 
 pub async fn load_operation(

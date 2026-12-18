@@ -6,9 +6,22 @@ use serde_json::Value;
 pub enum Command {
     Add,
     List,
+    Ls,
+    Long,
+    Minimal,
     Next,
     Ready,
     Waiting,
+    Active,
+    AllTasks,
+    Blocked,
+    Blocking,
+    Unblocked,
+    Completed,
+    Overdue,
+    Oldest,
+    Newest,
+    Recurring,
     Modify,
     Done,
     Delete,
@@ -21,10 +34,20 @@ pub enum Command {
     Undo,
     Stats,
     Summary,
-    History,
+    HistoryDaily,
+    HistoryWeekly,
+    HistoryMonthly,
+    HistoryAnnual,
+    GHistoryDaily,
+    GHistoryWeekly,
+    GHistoryMonthly,
+    GHistoryAnnual,
     Calendar,
     Timesheet,
-    Burndown,
+    BurndownDaily,
+    BurndownWeekly,
+    BurndownMonthly,
+    BurndownAnnual,
     Edit,
     Sync,
     Export,
@@ -34,6 +57,18 @@ pub enum Command {
     Config,
     Context,
     Import,
+    Calc,
+    Exec,
+    Append,
+    Prepend,
+    Log,
+    Ids,
+    Uuids,
+    Reports,
+    Columns,
+    Show,
+    Udas,
+    Diagnostics,
     Version,
     Info,
     Help,
@@ -43,10 +78,23 @@ impl Command {
     pub fn from_token(token: &str) -> Option<Self> {
         match token.to_ascii_lowercase().as_str() {
             "add" => Some(Command::Add),
-            "list" | "ls" => Some(Command::List),
+            "list" => Some(Command::List),
+            "ls" => Some(Command::Ls),
+            "long" => Some(Command::Long),
+            "minimal" => Some(Command::Minimal),
             "next" => Some(Command::Next),
             "ready" => Some(Command::Ready),
             "waiting" => Some(Command::Waiting),
+            "active" => Some(Command::Active),
+            "all" => Some(Command::AllTasks),
+            "blocked" => Some(Command::Blocked),
+            "blocking" => Some(Command::Blocking),
+            "unblocked" => Some(Command::Unblocked),
+            "completed" => Some(Command::Completed),
+            "overdue" => Some(Command::Overdue),
+            "oldest" => Some(Command::Oldest),
+            "newest" => Some(Command::Newest),
+            "recurring" => Some(Command::Recurring),
             "modify" | "update" => Some(Command::Modify),
             "done" | "complete" | "finish" => Some(Command::Done),
             "delete" | "rm" => Some(Command::Delete),
@@ -59,10 +107,20 @@ impl Command {
             "undo" => Some(Command::Undo),
             "stats" => Some(Command::Stats),
             "summary" => Some(Command::Summary),
-            "history" => Some(Command::History),
+            "history" | "history.monthly" => Some(Command::HistoryMonthly),
+            "history.daily" => Some(Command::HistoryDaily),
+            "history.weekly" => Some(Command::HistoryWeekly),
+            "history.annual" => Some(Command::HistoryAnnual),
+            "ghistory" | "ghistory.monthly" => Some(Command::GHistoryMonthly),
+            "ghistory.daily" => Some(Command::GHistoryDaily),
+            "ghistory.weekly" => Some(Command::GHistoryWeekly),
+            "ghistory.annual" => Some(Command::GHistoryAnnual),
             "calendar" | "cal" => Some(Command::Calendar),
             "timesheet" | "ts" => Some(Command::Timesheet),
-            "burndown" => Some(Command::Burndown),
+            "burndown" | "burndown.weekly" => Some(Command::BurndownWeekly),
+            "burndown.daily" => Some(Command::BurndownDaily),
+            "burndown.monthly" => Some(Command::BurndownMonthly),
+            "burndown.annual" => Some(Command::BurndownAnnual),
             "edit" => Some(Command::Edit),
             "sync" => Some(Command::Sync),
             "export" => Some(Command::Export),
@@ -72,6 +130,18 @@ impl Command {
             "config" => Some(Command::Config),
             "context" => Some(Command::Context),
             "import" => Some(Command::Import),
+            "calc" => Some(Command::Calc),
+            "exec" | "execute" => Some(Command::Exec),
+            "append" => Some(Command::Append),
+            "prepend" => Some(Command::Prepend),
+            "log" => Some(Command::Log),
+            "ids" => Some(Command::Ids),
+            "uuids" => Some(Command::Uuids),
+            "reports" => Some(Command::Reports),
+            "columns" => Some(Command::Columns),
+            "show" => Some(Command::Show),
+            "udas" | "_udas" => Some(Command::Udas),
+            "diagnostics" => Some(Command::Diagnostics),
             "version" | "--version" => Some(Command::Version),
             "info" => Some(Command::Info),
             "help" | "--help" | "-h" => Some(Command::Help),
@@ -138,9 +208,36 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
 
     match command {
         Command::List
+        | Command::Ls
+        | Command::Long
+        | Command::Minimal
         | Command::Next
         | Command::Ready
         | Command::Waiting
+        | Command::Active
+        | Command::AllTasks
+        | Command::Blocked
+        | Command::Blocking
+        | Command::Unblocked
+        | Command::Completed
+        | Command::Overdue
+        | Command::Oldest
+        | Command::Newest
+        | Command::Recurring
+        | Command::HistoryDaily
+        | Command::HistoryWeekly
+        | Command::HistoryMonthly
+        | Command::HistoryAnnual
+        | Command::GHistoryDaily
+        | Command::GHistoryWeekly
+        | Command::GHistoryMonthly
+        | Command::GHistoryAnnual
+        | Command::BurndownDaily
+        | Command::BurndownWeekly
+        | Command::BurndownMonthly
+        | Command::BurndownAnnual
+        | Command::Ids
+        | Command::Uuids
         | Command::Export
         | Command::Count => {
             let mut filter_tokens = before;
@@ -152,9 +249,14 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 rc_overrides,
             })
         }
-        Command::Add => {
+        Command::Add | Command::Log => {
             if !before.is_empty() {
-                return Err("unexpected filter before 'add'".into());
+                let name = if command == Command::Add {
+                    "add"
+                } else {
+                    "log"
+                };
+                return Err(format!("unexpected filter before '{name}'"));
             }
             Ok(ParsedArgs {
                 command,
@@ -172,6 +274,8 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
         | Command::Denotate
         | Command::Duplicate
         | Command::Purge
+        | Command::Append
+        | Command::Prepend
         | Command::Edit => Ok(ParsedArgs {
             command,
             filter_tokens: before,
@@ -184,13 +288,41 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
             command_args: after,
             rc_overrides,
         }),
+        Command::Calc | Command::Exec => {
+            if !before.is_empty() {
+                let name = if command == Command::Calc {
+                    "calc"
+                } else {
+                    "exec"
+                };
+                return Err(format!("unexpected filter before '{name}'"));
+            }
+            Ok(ParsedArgs {
+                command,
+                filter_tokens: Vec::new(),
+                command_args: after,
+                rc_overrides,
+            })
+        }
+        Command::Columns
+        | Command::Show
+        | Command::Reports
+        | Command::Udas
+        | Command::Diagnostics => {
+            let mut command_args = before;
+            command_args.extend(after);
+            Ok(ParsedArgs {
+                command,
+                filter_tokens: Vec::new(),
+                command_args,
+                rc_overrides,
+            })
+        }
         Command::Undo
         | Command::Stats
         | Command::Summary
-        | Command::History
         | Command::Calendar
         | Command::Timesheet
-        | Command::Burndown
         | Command::Sync
         | Command::Projects
         | Command::Tags

@@ -766,4 +766,41 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     }
     let (_, _, body) = send(&app, "GET", "/v1/history", None, &[]).await;
     assert!(!json_body(&body)["months"].as_array().unwrap().is_empty());
+
+    let (status, _, body) = send(&app, "GET", "/v1/history?period=daily", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let history = json_body(&body);
+    assert_eq!(history["period"], "daily");
+    assert!(!history["buckets"].as_array().unwrap().is_empty());
+    assert!(history["buckets"][0]["added"].as_i64().unwrap() >= 1);
+
+    let (status, _, _) = send(&app, "GET", "/v1/history?period=hourly", None, &[]).await;
+    assert!(status.is_client_error());
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/v1/burndown?period=weekly&cumulative=off",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let burndown = json_body(&body);
+    assert_eq!(burndown["period"], "weekly");
+    assert_eq!(burndown["cumulative"], false);
+    let points = burndown["points"].as_array().unwrap();
+    assert!(!points.is_empty());
+    assert!(points[0].get("started").is_some());
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/v1/burndown?period=annual&cumulative=on",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["period"], "annual");
 }

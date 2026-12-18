@@ -756,3 +756,34 @@ async fn golden_modify_annotate_start_duplicate_and_undo_match_taskwarrior() {
     golden.both_ok(&["undo"]);
     check("after undo");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_calc_expressions_match_taskwarrior() {
+    let Some(golden) = Golden::start("calc").await else {
+        return;
+    };
+    for expression in [
+        "1+2",
+        "10/4",
+        "2d",
+        "3 > 2",
+        "2 < 3",
+        "true and false",
+        "false or true",
+        "\"abc\"",
+        "abc",
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "2d + 3d",
+    ] {
+        let real = golden.real(&["calc", expression]);
+        let ours = golden.ours(&["calc", expression]);
+        assert!(real.status.success(), "real calc {expression}: {:?}", real);
+        assert!(ours.status.success(), "our calc {expression}: {:?}", ours);
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout).trim(),
+            String::from_utf8_lossy(&real.stdout).trim(),
+            "calc {expression}"
+        );
+    }
+}

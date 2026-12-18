@@ -15,15 +15,16 @@ use serde_json::{Map, Value};
 use taskpacifist_api::{
     ActionError, ActiveContext, BurndownPoint, BurndownResponse, CalendarDay, CalendarResponse,
     Capabilities, Config, ConfigPatch, Context, ContextDefinition, ContextsResponse, CountResult,
-    ExportQuery, Filter as ApiFilter, HistoryMonth, HistoryResponse, ImportResult, Info, Operation,
-    ProjectsResponse, ReportsResponse, StatsResponse, SummaryBucket, SummaryResponse, TagsResponse,
-    Task, TaskActionRequest, TaskActionResult, TaskCreate, TaskModification, TaskMutationResult,
-    TaskQuery, TimesheetDay, TimesheetEntry, TimesheetResponse, UndoRequest, UndoResult, UndoStack,
-    UserInfo,
+    ExportQuery, Filter as ApiFilter, HistoryBucket, HistoryMonth, HistoryResponse, ImportResult,
+    Info, Operation, ProjectsResponse, ReportsResponse, StatsResponse, SummaryBucket,
+    SummaryResponse, TagsResponse, Task, TaskActionRequest, TaskActionResult, TaskCreate,
+    TaskModification, TaskMutationResult, TaskQuery, TimesheetDay, TimesheetEntry,
+    TimesheetResponse, UndoRequest, UndoResult, UndoStack, UserInfo,
 };
 use taskpacifist_core::{
     Annotation as DomainAnnotation, Computed, Task as DomainTask, TaskStatus, TimeContext,
-    UrgencyConfig, compute_all_with_config, format_utc, parse_datetime, update_recurrence_mask,
+    UrgencyConfig, compute_all_with_config, eval_filter, format_utc, parse_datetime, parse_filter,
+    update_recurrence_mask,
 };
 use turso::Connection;
 use uuid::Uuid;
@@ -3054,11 +3055,96 @@ async fn get_summary(
     ))
 }
 
+async fn analytics_tasks(
+    state: &crate::state::AppState,
+    conn: &Connection,
+    headers: &HeaderMap,
+    profile: &str,
+    filter: Option<&str>,
+    rc_pairs: &[(String, String)],
+) -> Result<(Vec<DomainTask>, TimeContext, ConfigSnapshot), ApiError> {
+    let (snapshot, ctx) = load_config_and_ctx(state, conn, headers, profile, rc_pairs).await?;
+    let mut tasks = db::load_tasks(conn, profile).await?;
+    if let Some(raw) = filter.map(str::trim).filter(|f| !f.is_empty()) {
+        let expr = parse_filter(raw)
+            .map_err(|e| ApiError::validation_field("filter", "invalid_filter", e))?;
+        let computed = compute_all_with_config(&tasks, &ctx, &urgency_config(&snapshot.values));
+        tasks.retain(|task| {
+            computed
+                .get(&task.uuid)
+                .map(|c| eval_filter(&expr, task, c, &ctx))
+                .unwrap_or(false)
+        });
+    }
+    Ok((tasks, ctx, snapshot))
+}
+
+fn week_start_date(mut date: chrono::NaiveDate, weekstart: &str) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let offset = if weekstart.eq_ignore_ascii_case("monday") {
+        date.weekday().num_days_from_monday() as i64
+    } else {
+        date.weekday().num_days_from_sunday() as i64
+    };
+    date -= chrono::Duration::days(offset);
+    date
+}
+
+fn quantize_local_date(
+    date: chrono::NaiveDate,
+    period: &str,
+    weekstart: &str,
+) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    match period {
+        "daily" => date,
+        "weekly" => week_start_date(date, weekstart),
+        "monthly" => chrono::NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date),
+        "annual" => chrono::NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap_or(date),
+        _ => date,
+    }
+}
+
+fn period_key(date: chrono::NaiveDate, period: &str, weekstart: &str) -> String {
+    let date = quantize_local_date(date, period, weekstart);
+    match period {
+        "monthly" => date.format("%Y-%m").to_string(),
+        "annual" => date.format("%Y").to_string(),
+        _ => date.format("%Y-%m-%d").to_string(),
+    }
+}
+
+fn task_local_date(raw: &str, ctx: &TimeContext) -> Option<chrono::NaiveDate> {
+    use chrono::Datelike;
+    let dt = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let local = dt.with_timezone(&ctx.tz);
+    chrono::NaiveDate::from_ymd_opt(local.year(), local.month(), local.day())
+}
+
+fn validate_period(period: &str) -> Result<(), ApiError> {
+    if matches!(period, "daily" | "weekly" | "monthly" | "annual") {
+        Ok(())
+    } else {
+        Err(ApiError::validation_field(
+            "period",
+            "invalid_period",
+            "period must be daily, weekly, monthly or annual",
+        ))
+    }
+}
+
 async fn get_history(
     State(state): State<crate::state::AppState>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let profile = state.authenticate(&headers)?;
+    let pairs = query_pairs(raw)?;
+    let period = param(&pairs, "period").map(str::to_string);
+    if let Some(period) = &period {
+        validate_period(period)?;
+    }
+    let filter = param(&pairs, "filter");
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let all = db::load_tasks(conn, &profile).await?;
@@ -3086,9 +3172,57 @@ async fn get_history(
             created,
         })
         .collect();
+
+    let mut buckets = Vec::new();
+    if let Some(period) = &period {
+        let rc_pairs = parse_rc_overrides(&pairs);
+        let (tasks, ctx, snapshot) =
+            analytics_tasks(&state, conn, &headers, &profile, filter, &rc_pairs).await?;
+        let weekstart = snapshot
+            .values
+            .get("weekstart")
+            .cloned()
+            .unwrap_or_else(|| "sunday".to_string());
+        let mut groups: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+        for task in &tasks {
+            if let Some(entry) = task_local_date(&task.entry, &ctx) {
+                let key = period_key(entry, period, &weekstart);
+                let group = groups.entry(key).or_default();
+                if task.status != TaskStatus::Recurring {
+                    group.0 += 1;
+                }
+            }
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Deleted) {
+                if let Some(end_raw) = task.end.as_deref() {
+                    if let Some(end) = task_local_date(end_raw, &ctx) {
+                        let key = period_key(end, period, &weekstart);
+                        let group = groups.entry(key).or_default();
+                        if task.status == TaskStatus::Deleted {
+                            group.2 += 1;
+                        } else {
+                            group.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (key, (added, completed, deleted)) in groups {
+            buckets.push(HistoryBucket {
+                period: key,
+                added,
+                completed,
+                deleted,
+                net: added - completed - deleted,
+            });
+        }
+    }
     Ok(json_response(
         StatusCode::OK,
-        &HistoryResponse { months },
+        &HistoryResponse {
+            months,
+            buckets,
+            period,
+        },
         None,
     ))
 }
@@ -3313,64 +3447,156 @@ async fn get_calendar(
     ))
 }
 
+fn prev_period_date(date: chrono::NaiveDate, period: &str) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    match period {
+        "daily" => date - chrono::Duration::days(1),
+        "weekly" => date - chrono::Duration::days(7),
+        "monthly" => {
+            if date.month() == 1 {
+                chrono::NaiveDate::from_ymd_opt(date.year() - 1, 12, 1).unwrap_or(date)
+            } else {
+                chrono::NaiveDate::from_ymd_opt(date.year(), date.month() - 1, 1).unwrap_or(date)
+            }
+        }
+        "annual" => chrono::NaiveDate::from_ymd_opt(date.year() - 1, 1, 1).unwrap_or(date),
+        _ => date - chrono::Duration::days(1),
+    }
+}
+
+fn period_index(
+    date: chrono::NaiveDate,
+    bars: &[chrono::NaiveDate],
+    period: &str,
+    weekstart: &str,
+) -> Option<i64> {
+    let quantized = quantize_local_date(date, period, weekstart);
+    let first = *bars.first()?;
+    if quantized < first {
+        return Some(-1);
+    }
+    match bars.binary_search(&quantized) {
+        Ok(idx) => Some(idx as i64),
+        Err(idx) if idx >= bars.len() => Some(bars.len() as i64),
+        Err(_) => None,
+    }
+}
+
 async fn get_burndown(
     State(state): State<crate::state::AppState>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
-    use chrono::{Duration, NaiveTime, TimeZone};
-
     let profile = state.authenticate(&headers)?;
+    let pairs = query_pairs(raw)?;
+    let period = param(&pairs, "period")
+        .unwrap_or("daily")
+        .to_ascii_lowercase();
+    validate_period(&period)?;
+    let filter = param(&pairs, "filter");
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &[]).await?;
-    let all = db::load_tasks(conn, &profile).await?;
-    let today = ctx.local_now().date_naive();
-    let mut points = Vec::new();
-    for offset in (0..30).rev() {
-        let date = today - Duration::days(offset);
-        let next_date = date + Duration::days(1);
-        let naive = next_date.and_time(NaiveTime::MIN);
-        let day_end = ctx
-            .tz
-            .from_local_datetime(&naive)
-            .earliest()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or(ctx.now);
-        let mut pending = 0i64;
-        let mut completed = 0i64;
-        for task in &all {
-            if task.status == TaskStatus::Deleted {
-                continue;
-            }
-            let entry_dt = chrono::DateTime::parse_from_rfc3339(&task.entry)
-                .ok()
-                .map(|d| d.with_timezone(&chrono::Utc));
-            let end_dt = task
-                .end
-                .as_deref()
-                .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
-                .map(|d| d.with_timezone(&chrono::Utc));
-            if task.status == TaskStatus::Completed {
-                if end_dt.map(|d| d < day_end).unwrap_or(false) {
-                    completed += 1;
+    let rc_pairs = parse_rc_overrides(&pairs);
+    let (tasks, ctx, snapshot) =
+        analytics_tasks(&state, conn, &headers, &profile, filter, &rc_pairs).await?;
+    let weekstart = snapshot
+        .values
+        .get("weekstart")
+        .cloned()
+        .unwrap_or_else(|| "sunday".to_string());
+    let cumulative = match param(&pairs, "cumulative") {
+        Some(value) => crate::config::parse_config_bool(value),
+        None => snapshot
+            .values
+            .get("burndown.cumulative")
+            .map(|v| crate::config::parse_config_bool(v))
+            .unwrap_or(true),
+    };
+    let width = snapshot
+        .values
+        .get("defaultwidth")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(80);
+    let bars_count = ((width - 15) / 3).clamp(1, 60) as usize;
+    let today = ctx.now.with_timezone(&ctx.tz).date_naive();
+    let current_start = quantize_local_date(today, &period, &weekstart);
+    let mut bars = vec![current_start];
+    for _ in 1..bars_count {
+        let prev = prev_period_date(*bars.last().unwrap_or(&current_start), &period);
+        bars.push(prev);
+    }
+    bars.reverse();
+
+    let mut pending = vec![0i64; bars.len()];
+    let mut started = vec![0i64; bars.len()];
+    let mut done = vec![0i64; bars.len()];
+    for task in &tasks {
+        if matches!(task.status, TaskStatus::Deleted | TaskStatus::Recurring) {
+            continue;
+        }
+        let Some(entry_date) = task_local_date(&task.entry, &ctx) else {
+            continue;
+        };
+        let Some(entry_idx) = period_index(entry_date, &bars, &period, &weekstart) else {
+            continue;
+        };
+        if task.is_open() {
+            let from = entry_idx.max(0) as usize;
+            if from < bars.len() {
+                for slot in pending.iter_mut().skip(from) {
+                    *slot += 1;
                 }
             }
-            let existed = entry_dt.map(|d| d < day_end).unwrap_or(true);
-            let done_by_then = task.status == TaskStatus::Completed
-                && end_dt.map(|d| d < day_end).unwrap_or(false);
-            if existed && !done_by_then {
-                pending += 1;
+            if let Some(start_raw) = task.start.as_deref() {
+                if let Some(start_date) = task_local_date(start_raw, &ctx) {
+                    if let Some(start_idx) = period_index(start_date, &bars, &period, &weekstart) {
+                        let from = entry_idx.max(start_idx).max(0) as usize;
+                        for idx in from..bars.len() {
+                            pending[idx] -= 1;
+                            started[idx] += 1;
+                        }
+                    }
+                }
+            }
+        } else if task.status == TaskStatus::Completed {
+            let end_idx = task
+                .end
+                .as_deref()
+                .and_then(|raw| task_local_date(raw, &ctx))
+                .and_then(|date| period_index(date, &bars, &period, &weekstart))
+                .unwrap_or(bars.len() as i64);
+            let from = entry_idx.max(0) as usize;
+            let until = end_idx.max(0).min(bars.len() as i64) as usize;
+            for idx in from..until {
+                pending[idx] += 1;
+            }
+            if cumulative {
+                let from = entry_idx.max(end_idx).max(0) as usize;
+                for idx in from..bars.len() {
+                    done[idx] += 1;
+                }
+            } else if end_idx >= 0 && (end_idx as usize) < bars.len() {
+                done[end_idx as usize] += 1;
             }
         }
-        points.push(BurndownPoint {
-            date: date.format("%Y-%m-%d").to_string(),
-            pending,
-            completed,
-        });
     }
+    let points = bars
+        .iter()
+        .enumerate()
+        .map(|(idx, date)| BurndownPoint {
+            date: period_key(*date, &period, &weekstart),
+            pending: pending[idx].max(0),
+            started: started[idx].max(0),
+            completed: done[idx].max(0),
+        })
+        .collect();
     Ok(json_response(
         StatusCode::OK,
-        &BurndownResponse { points },
+        &BurndownResponse {
+            points,
+            period: Some(period),
+            cumulative: Some(cumulative),
+        },
         None,
     ))
 }

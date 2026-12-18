@@ -74,22 +74,48 @@ tp rc.confirmation=off 3 purge
 tp undo
 tp stats
 tp summary
-tp calendar 2026-12
+tp history.monthly
+tp ghistory.weekly
+tp calendar 12 2026
+tp calendar 2026 y
 tp timesheet
-tp burndown
+tp burndown.daily
+tp calc 'today + 2d'
+tp 1 append "more detail"
+tp ids
+tp show dateformat
 tp project:Work export
 tp context define work project:Work && tp context work
 tp config report.list.sort due+,priority-
 tp import tasks.json
 ```
 
-Supported commands: `add`, `list`/`ls`, `next`, `ready`, `waiting`,
-`modify`, `done`/`complete`, `delete`/`rm`, `start`, `stop`, `annotate`,
-`denotate`, `duplicate`/`dup`, `purge`, `undo`, `stats`, `summary`, `history`,
-`calendar`/`cal`, `timesheet`/`ts`, `burndown`, `edit`, `sync`, `export`,
-`count`, `projects`, `tags`, `config`, `context`, `import`, `version`, `info`,
-`help`. `rc.key=value` overrides are accepted anywhere and forwarded as server
-request overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
+Supported commands:
+
+- Reports: `list`, `ls`, `long`, `minimal`, `next`, `ready`, `waiting`,
+  `active`, `all`, `blocked`, `blocking`, `unblocked`, `completed`, `overdue`,
+  `oldest`, `newest`, `recurring`.
+- Task operations: `add`, `modify`, `done`/`complete`, `delete`/`rm`, `start`,
+  `stop`, `annotate`, `denotate`, `duplicate`/`dup`, `purge`, `append`,
+  `prepend`, `log`, `edit`, `undo`.
+- Metadata and configuration: `info`, `version`, `config`, `show`,
+  `columns`, `reports`, `udas`, `projects`, `tags`, `context`, `ids`, `uuids`,
+  `diagnostics`.
+- Analytics: `stats`, `summary`, `history.{daily,weekly,monthly,annual}`,
+  `ghistory.{daily,weekly,monthly,annual}`,
+  `burndown.{daily,weekly,monthly,annual}`, `timesheet`/`ts`, `calendar`/`cal`.
+  `history` aliases `history.monthly`, `ghistory` aliases `ghistory.monthly`,
+  and `burndown` aliases `burndown.weekly`.
+- Data and tools: `export`, `count`, `import`, `sync`, `calc`, `exec`/`execute`.
+
+`rc.key=value` overrides are accepted anywhere and forwarded as server request
+overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
+`calendar` accepts `[due | <month> <year> | <year>] [y]`; in an interactive
+terminal it supports `n`/`p`/`t`/`q` navigation. Reports honor Taskwarrior
+column modifiers (for example `due.countdown`, `project.parent`,
+`description.truncated_count`), date formats, hidden empty columns,
+`print.empty.columns`, minimal-report grouping breaks, row colors and
+`rc._forcecolor=on`/`rc.color=off`.
 
 ## Implemented API
 
@@ -110,8 +136,9 @@ request overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
 - `GET /v1/undo`, `POST /v1/undo` — snapshot-based undo journal for task
   mutations (add, modify, complete, delete, start, stop, annotate, denotate,
   duplicate, purge, import and bulk actions)
-- `GET /v1/stats`, `GET /v1/summary`, `GET /v1/history`,
-  `GET /v1/timesheet`, `GET /v1/calendar`, `GET /v1/burndown`
+- `GET /v1/stats`, `GET /v1/summary`, `GET /v1/history` (`period` and
+  `filter`), `GET /v1/timesheet`, `GET /v1/calendar`, `GET /v1/burndown`
+  (`period`, `cumulative` and `filter`)
 - `GET /v1/projects`, `GET /v1/tags`, `GET /v1/reports`
 - `GET/PUT/DELETE /v1/contexts`, `GET/PUT /v1/contexts/active`
 
@@ -131,8 +158,8 @@ timestamps are materialized as pending on reads. Mutating requests accept
 `Idempotent-Replayed: true`, and reusing a key with a different request
 returns 422.
 
-Not yet implemented: Taskwarrior hooks, aliases, `exec`/`calc`, offline sync,
-and advanced terminal formatting.
+Not yet implemented: Taskwarrior hooks, user-defined aliases, offline sync,
+and full interactive TUI behavior.
 
 Intentional differences from Taskwarrior 3:
 - Numeric task ids are stable and never recycled or renumbered; closed tasks are

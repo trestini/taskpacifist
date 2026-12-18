@@ -2997,11 +2997,13 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "chrono-tz",
  "iana-time-zone",
  "reqwest",
  "serde",
  "serde_json",
  "taskpacifist-api",
+ "taskpacifist-core",
  "taskpacifist-server",
  "tokio",
 ]

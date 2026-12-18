@@ -28,6 +28,14 @@ pub struct Resolved {
     report: Option<ReportInfo>,
 }
 
+fn strip_filter_limit(filter: &str) -> String {
+    filter
+        .split_whitespace()
+        .filter(|token| !token.to_ascii_lowercase().starts_with("limit:"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn resolve_context_filter(
     conn: &Connection,
     profile: &str,
@@ -85,7 +93,8 @@ async fn resolve_tasks(
         let def: ReportDef = get_report(&snapshot.values, name)
             .ok_or_else(|| ApiError::not_found(format!("report '{name}' is not defined")))?;
         if let Some(report_filter) = &def.filter {
-            let expr = parse_filter(report_filter).map_err(|e| {
+            let sanitized = strip_filter_limit(report_filter);
+            let expr = parse_filter(&sanitized).map_err(|e| {
                 ApiError::internal(format!(
                     "invalid filter configured for report '{name}': {e}"
                 ))

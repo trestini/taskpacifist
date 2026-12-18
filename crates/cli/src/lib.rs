@@ -1,3 +1,4 @@
+pub mod calc;
 pub mod client;
 pub mod commands;
 pub mod parse;

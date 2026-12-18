@@ -223,9 +223,220 @@ async fn cli_phase4_and_phase6_commands() {
     let out = run_ok(&url, &["timesheet"]);
     assert!(out.contains("Calendar item"), "{out}");
     let out = run_ok(&url, &["calendar"]);
-    assert!(out.contains("Calendar "), "{out}");
+    assert!(out.contains("Mo Tu We Th Fr Sa"), "{out}");
     let out = run_ok(&url, &["burndown"]);
-    assert!(out.contains("Date") && out.contains("Pending"), "{out}");
+    assert!(
+        out.contains("Weekly Burndown") && out.contains("Pending"),
+        "{out}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_metadata_and_editing_commands() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(&url, &["add", "First", "task", "project:Home", "+tag"]);
+    run_ok(&url, &["add", "Second", "task", "priority:H"]);
+    run_ok(&url, &["add", "Third", "task"]);
+    run_ok(&url, &["1", "done"]);
+
+    let out = run_ok(&url, &["2", "append", "tail"]);
+    assert!(
+        out.contains("Appending to task 2 'Second task tail'."),
+        "{out}"
+    );
+    assert!(out.contains("Appended 1 task."), "{out}");
+    let out = run_ok(&url, &["2", "prepend", "Head"]);
+    assert!(
+        out.contains("Prepending to task 2 'Head Second task tail'."),
+        "{out}"
+    );
+    assert!(out.contains("Prepended 1 task."), "{out}");
+
+    let out = run_ok(&url, &["log", "Done", "already", "project:Home"]);
+    assert!(out.contains("Logged task "), "{out}");
+
+    let out = run_ok(&url, &["ids"]);
+    assert_eq!(out.trim(), "2-3");
+    let out = run_ok(&url, &["+tag", "uuids"]);
+    assert_eq!(out.trim().len(), 36, "{out}");
+
+    let out = run_ok(&url, &["reports"]);
+    assert!(out.contains("burndown.weekly"), "{out}");
+    assert!(out.contains("history.monthly"), "{out}");
+    assert!(out.contains("29 reports"), "{out}");
+
+    let out = run_ok(&url, &["columns", "description"]);
+    assert!(out.contains("combined*"), "{out}");
+    assert!(out.contains("<uda>"), "{out}");
+    assert!(out.contains("Means default format"), "{out}");
+
+    let out = run_ok(&url, &["show", "dateformat"]);
+    assert!(out.contains("dateformat.report"), "{out}");
+    let out = run_ok(&url, &["show", "zzzz"]);
+    assert!(
+        out.contains("No matching configuration variables."),
+        "{out}"
+    );
+
+    let out = run_ok(&url, &["udas"]);
+    assert!(out.contains("priority"), "{out}");
+    assert!(out.contains("1 UDA defined"), "{out}");
+    assert!(out.contains("1"), "{out}");
+
+    let out = run_ok(&url, &["diagnostics"]);
+    assert!(out.contains("Broken references"), "{out}");
+    assert!(out.contains("No broken references found"), "{out}");
+
+    assert_eq!(run_ok(&url, &["calc", "10/4"]).trim(), "2");
+    assert_eq!(run_ok(&url, &["calc", "2d"]).trim(), "P2D");
+    let output = task(&url, &["calc", "1/0"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot divide by zero"));
+
+    let out = run_ok(&url, &["exec", "echo", "hello", "world"]);
+    assert_eq!(out.trim(), "hello world");
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_analytics_periods_and_enhanced_calendar() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(&url, &["add", "Completed", "one", "due:2026-12-20"]);
+    run_ok(
+        &url,
+        &["add", "Open", "one", "project:Home", "due:2026-12-25"],
+    );
+    run_ok(
+        &url,
+        &["add", "Recurring", "one", "due:2026-12-28", "recur:weekly"],
+    );
+    run_ok(&url, &["2", "start"]);
+    run_ok(&url, &["1", "done"]);
+
+    let out = run_ok(&url, &["history.daily"]);
+    assert!(out.contains("Year") && out.contains("Day"), "{out}");
+    assert!(out.contains("Added") && out.contains("Completed"), "{out}");
+    assert!(out.contains("Deleted") && out.contains("Net"), "{out}");
+    assert!(out.contains("Average"), "{out}");
+
+    let out = run_ok(&url, &["history.weekly"]);
+    assert!(out.contains("Year") && out.contains("Day"), "{out}");
+    let out = run_ok(&url, &["history.monthly"]);
+    assert!(out.contains("Month") && out.contains("Average"), "{out}");
+    let out = run_ok(&url, &["history.annual"]);
+    assert!(out.contains("Year") && out.contains("Average"), "{out}");
+
+    let out = run_ok(&url, &["ghistory.monthly"]);
+    assert!(out.contains("Number Added/Completed/Deleted"), "{out}");
+    assert!(
+        out.contains("Legend: + Added, X Completed, - Deleted"),
+        "{out}"
+    );
+    assert!(out.contains('+') && out.contains('X'), "{out}");
+    let out = run_ok(&url, &["ghistory.annual"]);
+    assert!(out.contains("Legend:"), "{out}");
+
+    for (command, title) in [
+        ("burndown.daily", "Daily Burndown"),
+        ("burndown.weekly", "Weekly Burndown"),
+        ("burndown.monthly", "Monthly Burndown"),
+        ("burndown.annual", "Annual Burndown"),
+    ] {
+        let out = run_ok(&url, &[command]);
+        assert!(out.contains(title), "{command}: {out}");
+        assert!(out.contains("Net Fix Rate:"), "{command}: {out}");
+        assert!(out.contains("Estimated completion:"), "{command}: {out}");
+        assert!(
+            out.contains("Done") && out.contains("Started") && out.contains("Pending"),
+            "{out}"
+        );
+    }
+
+    run_ok(&url, &["config", "burndown.cumulative", "off"]);
+    let out = run_ok(&url, &["burndown.daily"]);
+    assert!(out.contains("Daily Burndown"), "{out}");
+    let out = run_ok(&url, &["rc.burndown.cumulative=on", "burndown.weekly"]);
+    assert!(out.contains("Weekly Burndown"), "{out}");
+
+    let out = run_ok(&url, &["calendar", "12", "2026"]);
+    assert!(out.contains("December 2026"), "{out}");
+    assert!(out.contains("Su Mo Tu We Th Fr Sa"), "{out}");
+    assert!(out.contains("January 2027"), "{out}");
+
+    let out = run_ok(&url, &["calendar", "2026", "y"]);
+    assert!(out.contains("January 2026"), "{out}");
+    assert!(out.contains("December 2026"), "{out}");
+
+    let out = run_ok(&url, &["calendar", "12", "2026", "y"]);
+    assert!(out.contains("December 2026"), "{out}");
+    assert!(out.contains("November 2027"), "{out}");
+
+    let output = task(&url, &["calendar", "bogus"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not recognize argument"));
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_report_formatting_and_colors() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(
+        &url,
+        &[
+            "add",
+            "Colored",
+            "task",
+            "project:Home",
+            "+tag",
+            "due:2026-12-31",
+        ],
+    );
+    run_ok(&url, &["add", "Plain", "task"]);
+
+    let out = run_ok(&url, &["rc._forcecolor=on", "list"]);
+    assert!(out.contains("\x1b["), "{out}");
+
+    let out = run_ok(&url, &["rc._forcecolor=on", "rc.color=off", "list"]);
+    assert!(!out.contains("\x1b["), "{out}");
+
+    let out = run_ok(
+        &url,
+        &[
+            "rc._forcecolor=on",
+            "rc.rule.precedence.color=deleted",
+            "list",
+        ],
+    );
+    assert!(out.contains("\x1b["), "{out}");
+
+    let out = run_ok(&url, &["rc.dateformat=Y/M/D", "list"]);
+    assert!(out.contains("2026/12/31"), "{out}");
+
+    let out = run_ok(&url, &["2", "list"]);
+    assert!(!out.contains("Tags"), "{out}");
+    let out = run_ok(&url, &["rc.print.empty.columns=1", "2", "list"]);
+    assert!(out.contains("Tags"), "{out}");
+
+    let out = run_ok(&url, &["minimal"]);
+    assert!(out.contains("\n\n"), "{out}");
+
+    let out = run_ok(&url, &["columns", "DESC"]);
+    assert!(out.contains("description"), "{out}");
+
+    let out = run_ok(&url, &["show", "color.due"]);
+    assert!(out.contains("color.due.today"), "{out}");
+    let out = run_ok(&url, &["show", "COLOR.DUE"]);
+    assert!(
+        out.contains("No matching configuration variables."),
+        "{out}"
+    );
 
     handle.abort();
 }

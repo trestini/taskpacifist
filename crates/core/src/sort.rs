@@ -16,6 +16,7 @@ pub fn parse_sort(spec: &str) -> Vec<SortField> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|part| {
+            let part = part.strip_suffix('/').unwrap_or(part);
             let (name, descending) = if let Some(stripped) = part.strip_suffix('-') {
                 (stripped, true)
             } else if let Some(stripped) = part.strip_suffix('+') {
@@ -77,7 +78,11 @@ fn compare_field(field: &SortField, a: &Task, b: &Task, ca: &Computed, cb: &Comp
             &Some(b.status.as_str().to_string()),
             desc,
         ),
-        "project" => cmp_string_opt(&a.project, &b.project, desc),
+        "project" => cmp_string_opt(
+            &Some(a.project.clone().unwrap_or_default()),
+            &Some(b.project.clone().unwrap_or_default()),
+            desc,
+        ),
         "priority" => cmp_option(
             &priority_rank(&a.priority),
             &priority_rank(&b.priority),

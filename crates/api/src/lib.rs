@@ -582,8 +582,21 @@ pub struct HistoryMonth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryBucket {
+    pub period: String,
+    pub added: i64,
+    pub completed: i64,
+    pub deleted: i64,
+    pub net: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryResponse {
     pub months: Vec<HistoryMonth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<HistoryBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -625,10 +638,16 @@ pub struct CalendarResponse {
 pub struct BurndownPoint {
     pub date: String,
     pub pending: i64,
+    #[serde(default)]
+    pub started: i64,
     pub completed: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurndownResponse {
     pub points: Vec<BurndownPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative: Option<bool>,
 }

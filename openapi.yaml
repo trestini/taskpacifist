@@ -857,7 +857,21 @@ paths:
     get:
       tags: [Analytics]
       operationId: getHistory
-      summary: Monthly created and completed task counts
+      summary: Task history in daily, weekly, monthly or annual buckets
+      parameters:
+        - name: period
+          in: query
+          required: false
+          description: Bucket granularity; when omitted only legacy monthly totals are returned.
+          schema:
+            type: string
+            enum: [daily, weekly, monthly, annual]
+        - name: filter
+          in: query
+          required: false
+          description: Optional Taskwarrior filter expression applied when buckets are requested.
+          schema:
+            type: string
       responses:
         '200':
           description: History
@@ -867,6 +881,8 @@ paths:
                 $ref: '#/components/schemas/History'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
   /timesheet:
     get:
       tags: [Analytics]
@@ -909,7 +925,28 @@ paths:
     get:
       tags: [Analytics]
       operationId: getBurndown
-      summary: Thirty-day pending and completed trend
+      summary: Pending, started and completed trend by period
+      parameters:
+        - name: period
+          in: query
+          required: false
+          description: Bucket granularity; defaults to daily.
+          schema:
+            type: string
+            enum: [daily, weekly, monthly, annual]
+            default: daily
+        - name: cumulative
+          in: query
+          required: false
+          description: Overrides burndown.cumulative for the request.
+          schema:
+            type: boolean
+        - name: filter
+          in: query
+          required: false
+          description: Optional Taskwarrior filter expression.
+          schema:
+            type: string
       responses:
         '200':
           description: Burndown
@@ -919,6 +956,8 @@ paths:
                 $ref: '#/components/schemas/Burndown'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
   /projects:
     get:
       tags: [Metadata]
@@ -2189,6 +2228,21 @@ components:
           type: integer
         created:
           type: integer
+    HistoryBucket:
+      type: object
+      required: [period, added, completed, deleted, net]
+      properties:
+        period:
+          type: string
+          examples: ['2026-12-18', '2026-12', '2026']
+        added:
+          type: integer
+        completed:
+          type: integer
+        deleted:
+          type: integer
+        net:
+          type: integer
     History:
       type: object
       required: [months]
@@ -2197,6 +2251,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/HistoryMonth'
+        buckets:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryBucket'
+        period:
+          type: string
+          enum: [daily, weekly, monthly, annual]
     TimesheetEntry:
       type: object
       required: [id, uuid, description, completedAt]
@@ -2259,9 +2320,12 @@ components:
       properties:
         date:
           type: string
-          format: date
+          examples: ['2026-12', '2026']
         pending:
           type: integer
+        started:
+          type: integer
+          default: 0
         completed:
           type: integer
     Burndown:
@@ -2272,6 +2336,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BurndownPoint'
+        period:
+          type: string
+          enum: [daily, weekly, monthly, annual]
+        cumulative:
+          type: boolean
     Operation:
       type: object
       required: [id, command, timestamp]

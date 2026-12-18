@@ -1940,3 +1940,105 @@ async fn request_timeout_returns_504_and_lets_transaction_finish() {
     assert!(metrics["latency_ms_max"].as_f64().unwrap() >= 1.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soak_test_sustained_mixed_workload() {
+    let app = test_app_with_hardening(HardeningConfig {
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let workers = 6usize;
+    let rounds = 12usize;
+    let mut handles = Vec::new();
+    for worker in 0..workers {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            for round in 0..rounds {
+                let description = format!("Soak worker {worker} round {round}");
+                let (status, headers, body) = send(
+                    &app,
+                    "POST",
+                    "/v1/tasks",
+                    Some(json!({"description": description, "project": "Soak"})),
+                    &[],
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::CREATED,
+                    "{}",
+                    String::from_utf8_lossy(&body)
+                );
+                let task = json_body(&body);
+                let uuid = task["uuid"].as_str().unwrap().to_string();
+                let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+
+                let (status, _, body) = send(
+                    &app,
+                    "QUERY",
+                    "/v1/count",
+                    Some(json!({"filter": "project:Soak"})),
+                    &[],
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                assert!(json_body(&body)["count"].as_u64().unwrap() >= 1);
+
+                let (status, headers, body) = send(
+                    &app,
+                    "PATCH",
+                    &format!("/v1/tasks/{uuid}"),
+                    Some(json!({"set": {"priority": "M"}})),
+                    &[("if-match", &etag)],
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+
+                let (status, _, body) = send(
+                    &app,
+                    "POST",
+                    &format!("/v1/tasks/{uuid}/complete"),
+                    None,
+                    &[("if-match", &etag)],
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("join soak worker");
+    }
+    let expected = workers * rounds;
+    let (status, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": "project:Soak status:completed", "limit": 500})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json_body(&body)["total"], expected);
+
+    let expected_mutations = (expected * 3) as u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (status, _, body) = send(&app, "GET", "/v1/audit?limit=1", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let total = json_body(&body)["total"].as_u64().unwrap();
+        if total >= expected_mutations || std::time::Instant::now() >= deadline {
+            assert_eq!(total, expected_mutations, "audit entries after soak");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = json_body(&body);
+    assert!(metrics["mutations_total"].as_u64().unwrap() >= expected_mutations);
+    assert!(metrics["requests_total"].as_u64().unwrap() >= expected_mutations);
+}

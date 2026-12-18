@@ -1944,3 +1944,168 @@ async fn golden_cli_error_messages_match_taskwarrior() {
         "state after rejected commands",
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_contexts_aliases_and_custom_reports_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-contexts").await else {
+        return;
+    };
+    golden.both_add(&["High task", "project:Work", "priority:H"]);
+    golden.both_add(&["Low task", "project:Home", "priority:L"]);
+
+    for args in [
+        vec!["rc.alias.hi=priority:H", "hi", "count"],
+        vec!["rc.alias.workfilter=project:Work", "workfilter", "count"],
+    ] {
+        let real = golden.real(&args);
+        let ours = golden.ours(&args);
+        assert!(real.status.success());
+        assert!(ours.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&real.stdout),
+            "alias output for {args:?}"
+        );
+    }
+
+    let report_args = [
+        "rc.report.mywork.columns=description,project",
+        "rc.report.mywork.labels=Task,Project",
+        "rc.report.mywork.sort=description+",
+        "rc.report.mywork.filter=project:Work",
+        "mywork",
+    ];
+    let real = golden.real_verbose(&report_args);
+    let ours = golden.ours(&report_args);
+    assert!(
+        real.status.success(),
+        "real report failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "ours report failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    for (label, output) in [("real", &real), ("ours", &ours)] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("High task"), "{label} report: {stdout}");
+        assert!(stdout.contains("Work"), "{label} report: {stdout}");
+        assert!(!stdout.contains("Low task"), "{label} report: {stdout}");
+        assert!(stdout.contains("1 task"), "{label} report: {stdout}");
+    }
+
+    let real = golden.real(&["context", "define", "work", "project:Work"]);
+    let ours = golden.ours(&["context", "define", "work", "project:Work"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    let real = golden.real(&["context", "work"]);
+    let ours = golden.ours(&["context", "work"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+
+    let real = golden.real(&["count"]);
+    let ours = golden.ours(&["count"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&real.stdout).trim(),
+        "1",
+        "real context count"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ours.stdout).trim(),
+        "1",
+        "ours context count"
+    );
+
+    let real = golden.real_verbose(&["list"]);
+    let ours = golden.ours(&["list"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    for (label, output) in [("real", &real), ("ours", &ours)] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("High task"), "{label} list: {stdout}");
+        assert!(!stdout.contains("Low task"), "{label} list: {stdout}");
+        assert!(stdout.contains("1 task"), "{label} list: {stdout}");
+    }
+
+    let real = golden.real(&["context", "none"]);
+    let ours = golden.ours(&["context", "none"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    let real = golden.real(&["count"]);
+    let ours = golden.ours(&["count"]);
+    assert_eq!(
+        String::from_utf8_lossy(&ours.stdout),
+        String::from_utf8_lossy(&real.stdout),
+        "count after context unset"
+    );
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "contexts and aliases state",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_import_roundtrip_matches_taskwarrior() {
+    let Some(golden) = Golden::start("golden-import").await else {
+        return;
+    };
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "taskpacifist-golden-import-{}-{unique}.json",
+        std::process::id()
+    ));
+    let payload = r#"[
+      {
+        "uuid": "11111111-1111-4111-8111-111111111111",
+        "description": "Imported pending",
+        "status": "pending",
+        "project": "Inbox",
+        "priority": "H",
+        "tags": ["imported", "one"],
+        "entry": "20261201T120000Z",
+        "modified": "20261201T120000Z",
+        "due": "20261220T150000Z",
+        "annotations": [{"entry": "20261201T120000Z", "description": "import note"}]
+      },
+      {
+        "uuid": "22222222-2222-4222-8222-222222222222",
+        "description": "Imported dependent",
+        "status": "pending",
+        "project": "Work",
+        "priority": "L",
+        "depends": ["11111111-1111-4111-8111-111111111111"],
+        "entry": "20261202T120000Z",
+        "modified": "20261202T120000Z"
+      }
+    ]"#;
+    std::fs::write(&path, payload).unwrap();
+    let path_str = path.to_str().unwrap().to_string();
+    let real = golden.real(&["import", &path_str]);
+    let ours = golden.ours(&["import", &path_str]);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        real.status.success(),
+        "real import failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "ours import failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "imported tasks",
+    );
+    let real = golden.real_export(&["project:Work"]);
+    let ours = golden.our_export(&["project:Work"]);
+    assert_exports_match(&real, &ours, "imported filter");
+}

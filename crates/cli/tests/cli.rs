@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use taskpacifist_server::{build_router, open_state};
@@ -997,6 +999,494 @@ async fn cli_recurrence_confirmation_cascades_and_prompts() {
         let uuid = task["uuid"].as_str().unwrap_or_default();
         uuid != template_uuid && !children.iter().any(|c| c["uuid"] == uuid)
     }));
+
+    handle.abort();
+}
+
+struct HookDir {
+    path: PathBuf,
+    log: PathBuf,
+}
+
+impl HookDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "taskpacifist-hooks-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create hook dir");
+        let log = path.join("hook.log");
+        Self { path, log }
+    }
+
+    fn add_script(&self, name: &str, body: &str) {
+        let script = self.path.join(name);
+        let content = body.replace("__LOG__", &self.log.to_string_lossy());
+        std::fs::write(&script, content).expect("write hook script");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("hook script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod hook script");
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn clear_log(&self) {
+        let _ = std::fs::remove_file(&self.log);
+    }
+
+    fn rc_arg(&self) -> String {
+        format!("rc.hooks.location={}", self.path.display())
+    }
+}
+
+impl Drop for HookDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_hooks_lifecycle_transformations_chaining_and_feedback() {
+    let (url, handle) = spawn_server().await;
+    let hooks = HookDir::new("lifecycle");
+
+    hooks.add_script(
+        "on-launch.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+with open("__LOG__", "a") as f:
+    f.write("launch " + " ".join(sys.argv[1:]) + "\n")
+print("launch feedback")
+print("launch stderr", file=sys.stderr)
+"#,
+    );
+    hooks.add_script(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+with open("__LOG__", "a") as f:
+    f.write("add1 " + task["description"] + "\n")
+task["description"] = task["description"] + " [h1]"
+task.setdefault("tags", []).append("h1")
+task["project"] = "Hooked"
+task["myuda"] = "hello"
+print("add hook one")
+print(json.dumps(task))
+"#,
+    );
+    hooks.add_script(
+        "on-add.02.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+with open("__LOG__", "a") as f:
+    f.write("add2 " + ",".join(sorted(task.get("tags", []))) + "\n")
+task["tags"].append("h2")
+task.setdefault("annotations", []).append(
+    {"entry": task["entry"], "description": "from hook2"}
+)
+print("add hook two")
+print(json.dumps(task))
+"#,
+    );
+    hooks.add_script(
+        "on-modify.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+original = json.loads(lines[0])
+modified = json.loads(lines[1])
+with open("__LOG__", "a") as f:
+    f.write(
+        "modify " + original["description"] + " -> " + modified["status"] + "\n"
+    )
+modified["project"] = "ModifiedProject"
+modified.setdefault("tags", []).append("mod")
+print("modify feedback")
+print(json.dumps(modified))
+"#,
+    );
+    hooks.add_script(
+        "on-exit.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+tasks = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
+with open("__LOG__", "a") as f:
+    f.write(
+        "exit " + ",".join(sorted(t["description"] for t in tasks)) + "\n"
+    )
+print("exit feedback")
+"#,
+    );
+
+    let rc = hooks.rc_arg();
+    let output = task(&url, &[&rc, "add", "Buy", "milk"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Created task 1."), "{stdout}");
+    assert!(
+        !stdout.contains("add hook one"),
+        "feedback leaked to stdout: {stdout}"
+    );
+    for expected in [
+        "launch feedback",
+        "launch stderr",
+        "add hook one",
+        "add hook two",
+        "exit feedback",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in stderr: {stderr}"
+        );
+    }
+
+    let log = hooks.log_text();
+    assert!(
+        log.contains("launch api:2 args:task ")
+            && log.contains("command:add")
+            && log.contains("rc:")
+            && log.contains("data:")
+            && log.contains("version:"),
+        "unexpected launch args: {log}"
+    );
+    assert!(log.contains("add1 Buy milk"), "{log}");
+    assert!(
+        log.contains("add2 h1"),
+        "second on-add hook did not see chained output: {log}"
+    );
+    assert!(
+        log.contains("exit Buy milk"),
+        "on-exit should receive the pre-hook task: {log}"
+    );
+
+    let exported = export_tasks(&url);
+    let first = &exported[0];
+    assert_eq!(first["description"], "Buy milk [h1]");
+    assert_eq!(first["project"], "Hooked");
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["tags"], serde_json::json!(["h1", "h2"]));
+    assert_eq!(first["annotations"][0]["description"], "from hook2");
+    assert_eq!(first["myuda"], "hello");
+
+    hooks.clear_log();
+    let output = task(&url, &[&rc, "1", "modify", "priority:H"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("modify feedback"), "{stderr}");
+    assert!(stderr.contains("exit feedback"), "{stderr}");
+    let log = hooks.log_text();
+    assert!(log.contains("modify Buy milk [h1] -> pending"), "{log}");
+    assert!(
+        log.contains("exit Buy milk [h1]"),
+        "on-exit should get pre-modify-hook candidate: {log}"
+    );
+    let exported = export_tasks(&url);
+    let first = &exported[0];
+    assert_eq!(first["project"], "ModifiedProject");
+    assert_eq!(first["priority"], "H");
+    assert!(first["tags"].as_array().unwrap().iter().any(|t| t == "mod"));
+
+    hooks.clear_log();
+    let output = task(&url, &[&rc, "rc.confirmation=off", "1", "done"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = hooks.log_text();
+    assert!(log.contains("modify Buy milk [h1] -> completed"), "{log}");
+    assert!(log.contains("exit Buy milk [h1]"), "{log}");
+    let exported = export_tasks(&url);
+    assert_eq!(exported[0]["status"], "completed");
+    assert_eq!(exported[0]["project"], "ModifiedProject");
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_hooks_failures_abort_and_skip_exit() {
+    let (url, handle) = spawn_server().await;
+    let hooks = HookDir::new("failure");
+
+    hooks.add_script(
+        "on-exit.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+with open("__LOG__", "a") as f:
+    f.write("exit\n")
+"#,
+    );
+    hooks.add_script(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+print("custom hook rejection")
+sys.exit(1)
+"#,
+    );
+
+    let rc = hooks.rc_arg();
+    let output = task(&url, &[&rc, "add", "Rejected task"]);
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("custom hook rejection"), "{stderr}");
+    assert!(!stderr.contains("taskpacifist:"), "{stderr}");
+    assert!(
+        !hooks.log_text().contains("exit"),
+        "on-exit must be skipped after hook abort"
+    );
+    let exported = export_tasks(&url);
+    assert!(
+        exported.is_empty(),
+        "rejected add must roll back: {exported:?}"
+    );
+
+    hooks.clear_log();
+    std::fs::remove_file(hooks.path.join("on-add.01.py")).unwrap();
+    hooks.add_script(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+sys.exit(2)
+"#,
+    );
+    let output = task(&url, &[&rc, "add", "Rejected silently"]);
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Hook Error: Expected feedback from failing hook script:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("on-add.01.py"),
+        "expected hook script name in error: {stderr}"
+    );
+    assert!(!hooks.log_text().contains("exit"));
+
+    hooks.clear_log();
+    std::fs::remove_file(hooks.path.join("on-add.01.py")).unwrap();
+    hooks.add_script(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+print('{"not": "valid task"}')
+"#,
+    );
+    let output = task(&url, &[&rc, "add", "Bad hook output"]);
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("missing 'description' attribute"),
+        "{stderr}"
+    );
+    assert!(export_tasks(&url).is_empty());
+
+    // Disabled hooks do not run launch, add, modify or exit hooks.
+    hooks.clear_log();
+    std::fs::remove_file(hooks.path.join("on-add.01.py")).unwrap();
+    let output = task(&url, &[&rc, "rc.hooks=off", "add", "No hooks"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(hooks.log_text(), "");
+    assert_eq!(export_tasks(&url).len(), 1);
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_hooks_run_for_task_mutations_import_duplicate_and_recurrence() {
+    let (url, handle) = spawn_server().await;
+    let hooks = HookDir::new("mutations");
+
+    hooks.add_script(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+with open("__LOG__", "a") as f:
+    f.write("add " + task["description"] + "\n")
+task.setdefault("tags", []).append("created")
+print(json.dumps(task))
+"#,
+    );
+    hooks.add_script(
+        "on-modify.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+original = json.loads(lines[0])
+modified = json.loads(lines[1])
+with open("__LOG__", "a") as f:
+    f.write(
+        "modify "
+        + original["description"]
+        + " "
+        + original["status"]
+        + "->"
+        + modified["status"]
+        + "\n"
+    )
+modified.setdefault("tags", []).append("modified")
+print(json.dumps(modified))
+"#,
+    );
+
+    let rc = hooks.rc_arg();
+    let output = task(&url, &[&rc, "add", "Task one"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = task(&url, &[&rc, "1", "start"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = task(&url, &[&rc, "1", "stop"]);
+    assert!(output.status.success());
+    let output = task(&url, &[&rc, "1", "annotate", "note"]);
+    assert!(output.status.success());
+    let output = task(&url, &[&rc, "1", "denotate", "note"]);
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = task(&url, &[&rc, "1", "duplicate"]);
+    assert!(output.status.success());
+    let mut exported = export_tasks(&url);
+    assert_eq!(exported.len(), 2);
+    let copy = exported
+        .iter()
+        .find(|t| t["description"] == "Task one" && t["id"] == 2)
+        .expect("duplicate task");
+    assert!(
+        copy["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "created")
+    );
+    assert!(
+        copy["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "modified"),
+        "duplicate should not inherit modify hook tag yet: {copy:?}"
+    );
+
+    let output = task(&url, &[&rc, "rc.confirmation=off", "1", "delete"]);
+    assert!(output.status.success());
+    exported = export_tasks(&url);
+    let deleted = exported
+        .iter()
+        .find(|t| t["status"] == "deleted")
+        .unwrap_or_else(|| panic!("deleted task missing: {exported:?}"));
+    assert_eq!(deleted["description"], "Task one");
+    let log = hooks.log_text();
+    assert!(log.contains("modify Task one pending->pending"), "{log}");
+    assert!(log.contains("modify Task one pending->deleted"), "{log}");
+    assert!(
+        log.contains("add Task one"),
+        "duplicate triggers on-add: {log}"
+    );
+
+    // Recurring materialization on list/export triggers on-add for new children
+    // and on-modify for the template mask.
+    let output = task(
+        &url,
+        &[&rc, "add", "Water plants", "due:2026-01-01", "recur:daily"],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    hooks.clear_log();
+    let _ = run_ok(&url, &[&rc, "list"]);
+    let log = hooks.log_text();
+    assert!(log.contains("add Water plants"), "new child hook: {log}");
+    assert!(
+        log.contains("modify Water plants recurring->recurring"),
+        "template mask hook: {log}"
+    );
+    let exported = export_tasks(&url);
+    let child = exported
+        .iter()
+        .find(|t| t["description"] == "Water plants" && t["status"] == "pending")
+        .expect("materialized child");
+    assert!(
+        child["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "created")
+    );
+    let template = exported
+        .iter()
+        .find(|t| t["status"] == "recurring")
+        .expect("template");
+    assert!(template["mask"].as_str().is_some());
+
+    // Import triggers on-add for new tasks and on-modify for merged tasks.
+    hooks.clear_log();
+    let import_body = serde_json::json!([
+        {
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "description": "Imported new",
+            "status": "pending",
+            "entry": "2026-01-01T00:00:00Z"
+        },
+        {
+            "uuid": child["uuid"],
+            "description": "Imported merge",
+            "status": "pending",
+            "entry": "2026-01-01T00:00:00Z"
+        }
+    ]);
+    let client = reqwest::Client::new();
+    let mut import_url = reqwest::Url::parse(&format!("{url}/v1/import")).expect("parse url");
+    import_url
+        .query_pairs_mut()
+        .append_pair("rc", &format!("hooks.location={}", hooks.path.display()));
+    let response = client
+        .post(import_url)
+        .json(&import_body)
+        .send()
+        .await
+        .expect("import request");
+    assert!(response.status().is_success(), "{}", response.status());
+    let log = hooks.log_text();
+    assert!(log.contains("add Imported new"), "{log}");
+    assert!(log.contains("modify Water plants"), "{log}");
 
     handle.abort();
 }

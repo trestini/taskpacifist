@@ -129,8 +129,16 @@ async fn resolve_tasks(
     let mut all_tasks = crate::db::load_tasks(conn, profile).await?;
     let recurrence = recurrence_settings(&snapshot.values);
     if recurrence.enabled && recurrence.gc {
-        crate::db::refresh_recurrence(conn, profile, &mut all_tasks, &ctx, recurrence.limit)
-            .await?;
+        let hooks = crate::hooks::Hooks::from_request(state, headers, &snapshot.values, "list");
+        crate::db::refresh_recurrence(
+            conn,
+            profile,
+            &mut all_tasks,
+            &ctx,
+            recurrence.limit,
+            Some(&hooks),
+        )
+        .await?;
     }
     taskpacifist_core::refresh_waiting(&mut all_tasks, ctx.now);
     let urgency_config = urgency_config(&snapshot.values);

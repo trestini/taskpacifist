@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod handlers;
+pub mod hooks;
 pub mod query;
 pub mod state;
 
@@ -36,5 +37,6 @@ pub async fn open_state(
         default_profile: "default".to_string(),
         default_timezone,
         server_version: env!("CARGO_PKG_VERSION").to_string(),
+        hook_sessions: Arc::new(Mutex::new(HashMap::new())),
     })
 }

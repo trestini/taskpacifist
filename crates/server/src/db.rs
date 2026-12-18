@@ -356,9 +356,16 @@ pub async fn refresh_recurrence(
     tasks: &mut Vec<Task>,
     ctx: &TimeContext,
     limit: i64,
+    hooks: Option<&crate::hooks::Hooks>,
 ) -> Result<(), ApiError> {
     let plan = plan_recurrence(tasks, ctx, limit);
-    for updated in plan.updated {
+    for mut updated in plan.updated {
+        let before = tasks.iter().find(|t| t.uuid == updated.uuid).cloned();
+        if let Some(hooks) = hooks
+            && let Some(before) = &before
+        {
+            hooks.on_modify(before, &mut updated).await?;
+        }
         if let Some(idx) = tasks.iter().position(|t| t.uuid == updated.uuid) {
             tasks[idx] = updated.clone();
         }
@@ -367,6 +374,9 @@ pub async fn refresh_recurrence(
     for mut child in plan.created {
         let id = allocate_task_id(conn, profile).await?;
         child.id = id;
+        if let Some(hooks) = hooks {
+            hooks.on_add(&mut child).await?;
+        }
         insert_task(conn, profile, &child).await?;
         tasks.push(child);
     }

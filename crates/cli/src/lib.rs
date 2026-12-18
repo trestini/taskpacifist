@@ -9,12 +9,24 @@ use std::fmt;
 #[derive(Debug)]
 pub struct CliError {
     pub message: String,
+    pub exit_code: i32,
+    pub raw: bool,
 }
 
 impl CliError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            exit_code: 1,
+            raw: false,
+        }
+    }
+
+    pub fn hook(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 4,
+            raw: true,
         }
     }
 }

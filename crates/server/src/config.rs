@@ -14,6 +14,7 @@ pub fn default_config() -> BTreeMap<String, String> {
         ("defaultheight", "24"),
         ("search.case.sensitive", "1"),
         ("recurrence", "1"),
+        ("hooks", "1"),
         ("recurrence.limit", "1"),
         ("recurrence.confirmation", "prompt"),
         ("gc", "1"),

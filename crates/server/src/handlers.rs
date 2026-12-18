@@ -36,6 +36,7 @@ use crate::config::{
 };
 use crate::db;
 use crate::error::ApiError;
+use crate::hooks::{self, Hooks};
 use crate::query;
 use crate::state::config_timezone;
 
@@ -77,12 +78,96 @@ pub fn app(state: crate::state::AppState) -> Router {
         .route(
             "/contexts/{name}",
             put(put_context_handler).delete(delete_context_handler),
-        );
+        )
+        .route("/hooks/launch", post(hooks_launch))
+        .route("/hooks/exit", post(hooks_exit));
     let api = api.layer(middleware::from_fn_with_state(
         state.clone(),
         idempotency_middleware,
     ));
-    Router::new().nest("/v1", api).with_state(state)
+    Router::new()
+        .nest("/v1", api)
+        .with_state(state)
+        .layer(middleware::from_fn(hook_feedback_middleware))
+}
+
+async fn hook_feedback_middleware(request: Request, next: Next) -> Response {
+    let (mut response, feedback) = hooks::collect_feedback(next.run(request)).await;
+    for line in feedback {
+        if let Ok(value) = header::HeaderValue::from_str(&hooks::percent_encode(&line)) {
+            response.headers_mut().append(hooks::FEEDBACK_HEADER, value);
+        }
+    }
+    response
+}
+
+async fn hooks_launch(
+    State(state): State<crate::state::AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let _profile = state.authenticate(&headers)?;
+    let pairs = query_pairs(raw)?;
+    let rc_pairs = parse_rc_overrides(&pairs);
+    let guard = state.db.lock().await;
+    let conn: &Connection = &guard;
+    let mut snapshot = load_effective_config(conn, &_profile).await?;
+    apply_overrides(&mut snapshot.values, &rc_pairs);
+    let session_id = headers
+        .get(hooks::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(hooks::percent_decode);
+    if let Some(session_id) = session_id.clone() {
+        state
+            .hook_sessions
+            .lock()
+            .await
+            .insert(session_id, hooks::HookSession::new());
+    }
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "launch");
+    if let Err(err) = hook_engine.on_launch().await {
+        if let Some(session_id) = session_id {
+            state.hook_sessions.lock().await.remove(&session_id);
+        }
+        return Err(err.into());
+    }
+    Ok(empty_response(StatusCode::NO_CONTENT, &[]))
+}
+
+async fn hooks_exit(
+    State(state): State<crate::state::AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let profile = state.authenticate(&headers)?;
+    let pairs = query_pairs(raw)?;
+    let rc_pairs = parse_rc_overrides(&pairs);
+    let guard = state.db.lock().await;
+    let conn: &Connection = &guard;
+    let mut snapshot = load_effective_config(conn, &profile).await?;
+    apply_overrides(&mut snapshot.values, &rc_pairs);
+    let session_id = headers
+        .get(hooks::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(hooks::percent_decode);
+    let Some(session_id) = session_id else {
+        return Ok(empty_response(StatusCode::NO_CONTENT, &[]));
+    };
+    let session = state.hook_sessions.lock().await.remove(&session_id);
+    let Some(session) = session else {
+        return Ok(empty_response(StatusCode::NO_CONTENT, &[]));
+    };
+    if session.aborted {
+        return Ok(empty_response(StatusCode::NO_CONTENT, &[]));
+    }
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "exit");
+    let changed: Vec<DomainTask> = session.changes.values().cloned().collect();
+    hook_engine.on_exit(&changed).await?;
+    Ok(empty_response(StatusCode::NO_CONTENT, &[]))
 }
 
 fn default_computed() -> Computed {
@@ -350,6 +435,7 @@ async fn update_parent_mask(
     all: &mut [DomainTask],
     child: &DomainTask,
     now: &str,
+    hooks: &Hooks,
 ) -> Result<Option<(DomainTask, DomainTask)>, ApiError> {
     let Some(parent_uuid) = child.parent else {
         return Ok(None);
@@ -364,6 +450,7 @@ async fn update_parent_mask(
     }
     parent.modified = now.to_string();
     parent.revision += 1;
+    hooks.on_modify(&old_parent, &mut parent).await?;
     db::update_task(conn, profile, &parent).await?;
     all[idx] = parent.clone();
     Ok(Some((old_parent, parent)))
@@ -559,6 +646,7 @@ async fn tasks_collection(
             let conn: &Connection = &guard;
             let (snapshot, ctx) =
                 load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+            let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "add");
 
             if request.description.trim().is_empty() {
                 return Err(ApiError::validation_field(
@@ -646,7 +734,7 @@ async fn tasks_collection(
                 } else {
                     TaskStatus::Pending
                 };
-                let task = DomainTask {
+                let mut task = DomainTask {
                     uuid: Uuid::new_v4(),
                     id,
                     description: request.description.trim().to_string(),
@@ -676,6 +764,7 @@ async fn tasks_collection(
                     udas: request.udas.clone().unwrap_or_default(),
                     revision: 1,
                 };
+                hook_engine.on_add(&mut task).await?;
                 db::insert_task(conn, &profile, &task).await?;
                 db::record_operation(conn, &profile, "add", &now_string, &[], &[task.uuid]).await?;
                 Ok(task)
@@ -1088,6 +1177,7 @@ async fn delete_task_record(
     idx: usize,
     now: &str,
     snapshots: &mut Vec<DomainTask>,
+    hooks: &Hooks,
 ) -> Result<bool, ApiError> {
     let original = all[idx].clone();
     if original.status == TaskStatus::Deleted {
@@ -1100,10 +1190,12 @@ async fn delete_task_record(
     }
     task.modified = now.to_string();
     task.revision += 1;
+    hooks.on_modify(&original, &mut task).await?;
     db::update_task(conn, profile, &task).await?;
     all[idx] = task.clone();
     push_unique_snapshot(snapshots, original);
-    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now).await? {
+    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now, hooks).await?
+    {
         push_unique_snapshot(snapshots, old_parent);
     }
     Ok(true)
@@ -1118,10 +1210,11 @@ async fn delete_task_with_cascade(
     now: &str,
     snapshots: &mut Vec<DomainTask>,
     touched: &mut HashSet<Uuid>,
+    hooks: &Hooks,
 ) -> Result<DomainTask, ApiError> {
     let original = all[idx].clone();
     let uuid = original.uuid;
-    delete_task_record(conn, profile, all, idx, now, snapshots).await?;
+    delete_task_record(conn, profile, all, idx, now, snapshots, hooks).await?;
     if cascade {
         if let Some(parent_uuid) = original.parent {
             let sibling_uuids: Vec<Uuid> = all
@@ -1138,14 +1231,15 @@ async fn delete_task_with_cascade(
                     && recurrence_task_active(all[sibling_idx].status)
                 {
                     touched.insert(sibling_uuid);
-                    delete_task_record(conn, profile, all, sibling_idx, now, snapshots).await?;
+                    delete_task_record(conn, profile, all, sibling_idx, now, snapshots, hooks)
+                        .await?;
                 }
             }
             if let Some(parent_idx) = all.iter().position(|t| t.uuid == parent_uuid)
                 && all[parent_idx].status != TaskStatus::Deleted
             {
                 touched.insert(parent_uuid);
-                delete_task_record(conn, profile, all, parent_idx, now, snapshots).await?;
+                delete_task_record(conn, profile, all, parent_idx, now, snapshots, hooks).await?;
             }
         } else if original.status == TaskStatus::Recurring {
             let child_uuids: Vec<Uuid> = all
@@ -1158,7 +1252,8 @@ async fn delete_task_with_cascade(
                     && recurrence_task_active(all[child_idx].status)
                 {
                     touched.insert(child_uuid);
-                    delete_task_record(conn, profile, all, child_idx, now, snapshots).await?;
+                    delete_task_record(conn, profile, all, child_idx, now, snapshots, hooks)
+                        .await?;
                 }
             }
         }
@@ -1175,16 +1270,19 @@ async fn apply_modification_record(
     ctx: &TimeContext,
     now: &str,
     snapshots: &mut Vec<DomainTask>,
+    hooks: &Hooks,
 ) -> Result<(), ApiError> {
     let original = all[idx].clone();
     let mut task = original.clone();
     apply_modification(&mut task, modification, all, ctx)?;
     task.modified = now.to_string();
     task.revision += 1;
+    hooks.on_modify(&original, &mut task).await?;
     db::update_task(conn, profile, &task).await?;
     all[idx] = task.clone();
     push_unique_snapshot(snapshots, original);
-    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now).await? {
+    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now, hooks).await?
+    {
         push_unique_snapshot(snapshots, old_parent);
     }
     Ok(())
@@ -1201,10 +1299,22 @@ async fn modify_task_with_cascade(
     now: &str,
     snapshots: &mut Vec<DomainTask>,
     touched: &mut HashSet<Uuid>,
+    hooks: &Hooks,
 ) -> Result<DomainTask, ApiError> {
     let original = all[idx].clone();
     let uuid = original.uuid;
-    apply_modification_record(conn, profile, all, idx, modification, ctx, now, snapshots).await?;
+    apply_modification_record(
+        conn,
+        profile,
+        all,
+        idx,
+        modification,
+        ctx,
+        now,
+        snapshots,
+        hooks,
+    )
+    .await?;
     if cascade {
         if let Some(parent_uuid) = original.parent {
             if !modification_is_denotate_only(modification) {
@@ -1231,6 +1341,7 @@ async fn modify_task_with_cascade(
                             ctx,
                             now,
                             snapshots,
+                            hooks,
                         )
                         .await?;
                     }
@@ -1246,6 +1357,7 @@ async fn modify_task_with_cascade(
                         ctx,
                         now,
                         snapshots,
+                        hooks,
                     )
                     .await?;
                 }
@@ -1272,6 +1384,7 @@ async fn modify_task_with_cascade(
                         ctx,
                         now,
                         snapshots,
+                        hooks,
                     )
                     .await?;
                 }
@@ -1365,6 +1478,7 @@ async fn patch_task(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "modify");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1387,6 +1501,7 @@ async fn patch_task(
             &now,
             &mut snapshots,
             &mut touched,
+            &hook_engine,
         )
         .await?;
         record_undo(conn, &profile, "modify", &ctx, &snapshots, &[]).await?;
@@ -1432,6 +1547,7 @@ async fn delete_task(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "delete");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1458,6 +1574,7 @@ async fn delete_task(
             &now,
             &mut snapshots,
             &mut touched,
+            &hook_engine,
         )
         .await?;
         record_undo(conn, &profile, "delete", &ctx, &snapshots, &[]).await?;
@@ -1502,6 +1619,7 @@ async fn complete_task(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "complete");
 
     db::begin(conn).await?;
     let result: Result<(DomainTask, Vec<Uuid>), ApiError> = async {
@@ -1522,11 +1640,12 @@ async fn complete_task(
         task.end = Some(now_string.clone());
         task.modified = now_string.clone();
         task.revision += 1;
+        hook_engine.on_modify(&snapshot, &mut task).await?;
         db::update_task(conn, &profile, &task).await?;
         all[idx] = task.clone();
         let mut snapshots = vec![snapshot];
         if let Some((old_parent, _)) =
-            update_parent_mask(conn, &profile, &mut all, &task, &now_string).await?
+            update_parent_mask(conn, &profile, &mut all, &task, &now_string, &hook_engine).await?
         {
             push_unique_snapshot(&mut snapshots, old_parent);
         }
@@ -1585,6 +1704,7 @@ async fn start_task(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "start");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1611,11 +1731,12 @@ async fn start_task(
         reconcile_wait_status(&mut task, &ctx)?;
         task.modified = now.clone();
         task.revision += 1;
+        hook_engine.on_modify(&snapshot, &mut task).await?;
         db::update_task(conn, &profile, &task).await?;
         all[idx] = task.clone();
         let mut snapshots = vec![snapshot];
         if let Some((old_parent, _)) =
-            update_parent_mask(conn, &profile, &mut all, &task, &now).await?
+            update_parent_mask(conn, &profile, &mut all, &task, &now, &hook_engine).await?
         {
             push_unique_snapshot(&mut snapshots, old_parent);
         }
@@ -1661,6 +1782,7 @@ async fn stop_task(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "stop");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1677,11 +1799,12 @@ async fn stop_task(
         task.start = None;
         task.modified = now.clone();
         task.revision += 1;
+        hook_engine.on_modify(&snapshot, &mut task).await?;
         db::update_task(conn, &profile, &task).await?;
         all[idx] = task.clone();
         let mut snapshots = vec![snapshot];
         if let Some((old_parent, _)) =
-            update_parent_mask(conn, &profile, &mut all, &task, &now).await?
+            update_parent_mask(conn, &profile, &mut all, &task, &now, &hook_engine).await?
         {
             push_unique_snapshot(&mut snapshots, old_parent);
         }
@@ -2134,6 +2257,7 @@ async fn import_tasks(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let now_string = format_utc(ctx.now);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "import");
 
     db::begin(conn).await?;
     let result: Result<(i64, i64, Vec<Uuid>), ApiError> = async {
@@ -2449,12 +2573,15 @@ async fn import_tasks(
             }
 
             if let Some(idx) = existing_idx {
-                snapshots.push(all[idx].clone());
+                let original = all[idx].clone();
+                snapshots.push(original.clone());
                 task.revision += 1;
+                hook_engine.on_modify(&original, &mut task).await?;
                 db::update_task(conn, &profile, &task).await?;
                 all[idx] = task.clone();
                 merged += 1;
             } else {
+                hook_engine.on_add(&mut task).await?;
                 db::insert_task(conn, &profile, &task).await?;
                 all.push(task.clone());
                 created_uuids.push(task.uuid);
@@ -2584,6 +2711,7 @@ async fn apply_task_action(
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let case_sensitive = search_case_sensitive(&snapshot.values);
     let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, action);
     db::begin(conn).await?;
 
     let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64), ApiError> = async {
@@ -2640,15 +2768,25 @@ async fn apply_task_action(
                         task.end = Some(now_string.clone());
                         task.modified = now_string.clone();
                         task.revision += 1;
+                        hook_engine
+                            .on_modify(&current, &mut task)
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
                         db::update_task(conn, &profile, &task)
                             .await
                             .map_err(|e| action_error(identifier.clone(), e))?;
                         all[idx] = task.clone();
                         let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) =
-                            update_parent_mask(conn, &profile, &mut all, &task, &now_string)
-                                .await
-                                .map_err(|e| action_error(identifier.clone(), e))?
+                        if let Some((old_parent, _)) = update_parent_mask(
+                            conn,
+                            &profile,
+                            &mut all,
+                            &task,
+                            &now_string,
+                            &hook_engine,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?
                         {
                             push_unique_snapshot(&mut snapshots, old_parent);
                         }
@@ -2676,6 +2814,7 @@ async fn apply_task_action(
                             &now_string,
                             &mut snapshots,
                             &mut cascade_touched,
+                            &hook_engine,
                         )
                         .await
                         .map_err(|e| action_error(identifier.clone(), e))?;
@@ -2706,15 +2845,25 @@ async fn apply_task_action(
                             .map_err(|e| action_error(identifier.clone(), e))?;
                         task.modified = now_string.clone();
                         task.revision += 1;
+                        hook_engine
+                            .on_modify(&current, &mut task)
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
                         db::update_task(conn, &profile, &task)
                             .await
                             .map_err(|e| action_error(identifier.clone(), e))?;
                         all[idx] = task.clone();
                         let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) =
-                            update_parent_mask(conn, &profile, &mut all, &task, &now_string)
-                                .await
-                                .map_err(|e| action_error(identifier.clone(), e))?
+                        if let Some((old_parent, _)) = update_parent_mask(
+                            conn,
+                            &profile,
+                            &mut all,
+                            &task,
+                            &now_string,
+                            &hook_engine,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?
                         {
                             push_unique_snapshot(&mut snapshots, old_parent);
                         }
@@ -2736,15 +2885,25 @@ async fn apply_task_action(
                         task.start = None;
                         task.modified = now_string.clone();
                         task.revision += 1;
+                        hook_engine
+                            .on_modify(&current, &mut task)
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
                         db::update_task(conn, &profile, &task)
                             .await
                             .map_err(|e| action_error(identifier.clone(), e))?;
                         all[idx] = task.clone();
                         let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) =
-                            update_parent_mask(conn, &profile, &mut all, &task, &now_string)
-                                .await
-                                .map_err(|e| action_error(identifier.clone(), e))?
+                        if let Some((old_parent, _)) = update_parent_mask(
+                            conn,
+                            &profile,
+                            &mut all,
+                            &task,
+                            &now_string,
+                            &hook_engine,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?
                         {
                             push_unique_snapshot(&mut snapshots, old_parent);
                         }
@@ -2790,6 +2949,7 @@ async fn apply_task_action(
                             &now_string,
                             &mut snapshots,
                             &mut cascade_touched,
+                            &hook_engine,
                         )
                         .await
                         .map_err(|e| action_error(identifier.clone(), e))?;
@@ -2820,6 +2980,7 @@ async fn apply_task_action(
                             &now_string,
                             &mut snapshots,
                             &mut cascade_touched,
+                            &hook_engine,
                         )
                         .await
                         .map_err(|e| action_error(identifier.clone(), e))?;
@@ -2863,6 +3024,10 @@ async fn apply_task_action(
                         }
                         task.modified = now_string;
                         task.revision += 1;
+                        hook_engine
+                            .on_modify(&current, &mut task)
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
                         db::update_task(conn, &profile, &task)
                             .await
                             .map_err(|e| action_error(identifier.clone(), e))?;
@@ -2880,6 +3045,10 @@ async fn apply_task_action(
                         let mut copy = duplicate_domain(&current, new_id, &now_string);
                         reconcile_wait_status(&mut copy, &ctx)
                             .map_err(|e| action_error(identifier.clone(), e))?;
+                        hook_engine
+                            .on_add(&mut copy)
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
                         db::insert_task(conn, &profile, &copy)
                             .await
                             .map_err(|e| action_error(identifier.clone(), e))?;
@@ -3003,6 +3172,7 @@ async fn duplicate_task(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let now_string = format_utc(ctx.now);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "duplicate");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -3012,6 +3182,7 @@ async fn duplicate_task(
         let id = db::allocate_task_id(conn, &profile).await?;
         let mut copy = duplicate_domain(source, id, &now_string);
         reconcile_wait_status(&mut copy, &ctx)?;
+        hook_engine.on_add(&mut copy).await?;
         db::insert_task(conn, &profile, &copy).await?;
         record_undo(conn, &profile, "duplicate", &ctx, &[], &[copy.uuid]).await?;
         Ok(copy)
@@ -3114,6 +3285,7 @@ async fn add_annotation(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "annotate");
     let modification = TaskModification {
         add_annotations: Some(vec![taskpacifist_api::AnnotationInput {
             description: input.description.trim().to_string(),
@@ -3143,6 +3315,7 @@ async fn add_annotation(
             &now,
             &mut snapshots,
             &mut touched,
+            &hook_engine,
         )
         .await?;
         record_undo(conn, &profile, "annotate", &ctx, &snapshots, &[]).await?;
@@ -3186,6 +3359,7 @@ async fn remove_annotation(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "denotate");
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -3201,6 +3375,7 @@ async fn remove_annotation(
         task.annotations.remove(index);
         task.modified = format_utc(ctx.now);
         task.revision += 1;
+        hook_engine.on_modify(&snapshot, &mut task).await?;
         db::update_task(conn, &profile, &task).await?;
         record_undo(conn, &profile, "denotate", &ctx, &[snapshot], &[]).await?;
         Ok(task)

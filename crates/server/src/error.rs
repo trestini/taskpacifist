@@ -118,6 +118,15 @@ impl ApiError {
             detail,
         )
     }
+
+    pub fn hook_error(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hook_error",
+            "Hook Error",
+            detail,
+        )
+    }
 }
 
 impl From<turso::Error> for ApiError {

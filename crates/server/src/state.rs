@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use turso::Connection;
 
 use crate::error::ApiError;
+use crate::hooks::HookSession;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -16,6 +17,7 @@ pub struct AppState {
     pub default_profile: String,
     pub default_timezone: String,
     pub server_version: String,
+    pub hook_sessions: Arc<Mutex<HashMap<String, HookSession>>>,
 }
 
 impl AppState {

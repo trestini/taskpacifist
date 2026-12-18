@@ -137,6 +137,15 @@ pub async fn run(client: &ApiClient, parsed: ParsedArgs) -> Result<(), CliError>
         Command::BurndownWeekly => burndown(client, &parsed, &rc, "weekly").await,
         Command::BurndownMonthly => burndown(client, &parsed, &rc, "monthly").await,
         Command::BurndownAnnual => burndown(client, &parsed, &rc, "annual").await,
+        Command::Aliases => list_aliases(client, &rc).await,
+        Command::Attributes => list_attributes(client, &rc).await,
+        Command::Colors => colors(client, &parsed, &rc).await,
+        Command::Commands => commands_table(&parsed),
+        Command::Get => dom_get(client, &parsed, &rc).await,
+        Command::Unique => unique_values(client, &parsed, &rc).await,
+        Command::Urgency => urgency_report(client, &parsed, &rc).await,
+        Command::Logo => logo(client, &rc).await,
+        Command::News => news(&parsed),
         Command::Edit => edit(client, &parsed, &rc).await,
         Command::Sync => {
             println!("Sync not required: the server is authoritative.");
@@ -179,6 +188,10 @@ projects | tags                                List projects or tags\n  \
 config [key] [value]                           Show or update configuration\n  \
 context [name|none|define name filter|delete name]  Manage contexts\n  \
 import [file ...]                              Import Taskwarrior JSON\n  \
+aliases | attributes | commands | reports       Show metadata lists\n  \
+color[s] [legend|<spec>]                       Show colors, legend or a sample\n  \
+get <DOM>... | unique <attr> | urgency         Inspect DOM, unique values or urgency\n  \
+logo | news                                    Show logo or release notes\n  \
 version | info | help                          Show version, server info or help\n\n\
 Environment:\n  \
 TASKPACIFIST_URL    Server URL (default http://127.0.0.1:8080)\n  \
@@ -2645,5 +2658,2005 @@ async fn diagnostics(client: &ApiClient, rc: &[(&str, String)]) -> Result<(), Cl
             println!("{line}");
         }
     }
+    Ok(())
+}
+
+async fn list_aliases(client: &ApiClient, rc: &[(&str, String)]) -> Result<(), CliError> {
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    for key in config.values.keys() {
+        if let Some(name) = key.strip_prefix("alias.") {
+            if !name.is_empty() {
+                println!("{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+const BUILTIN_ATTRIBUTES: &[&str] = &[
+    "depends",
+    "description",
+    "due",
+    "end",
+    "entry",
+    "id",
+    "imask",
+    "iter",
+    "iter_count",
+    "iter_type",
+    "last",
+    "mask",
+    "modified",
+    "parent",
+    "priority",
+    "project",
+    "recur",
+    "rtype",
+    "scheduled",
+    "start",
+    "status",
+    "tags",
+    "template",
+    "until",
+    "urgency",
+    "uuid",
+    "wait",
+];
+
+fn configured_udas(values: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut names: Vec<String> = values
+        .keys()
+        .filter_map(|key| {
+            let rest = key.strip_prefix("uda.")?;
+            let (name, attr) = rest.rsplit_once('.')?;
+            matches!(
+                attr,
+                "type" | "label" | "values" | "default" | "allowed" | "usage"
+            )
+            .then(|| name.to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn known_attributes(values: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut attrs: std::collections::BTreeSet<String> =
+        BUILTIN_ATTRIBUTES.iter().map(|s| s.to_string()).collect();
+    attrs.extend(configured_udas(values));
+    attrs.into_iter().collect()
+}
+
+async fn list_attributes(client: &ApiClient, rc: &[(&str, String)]) -> Result<(), CliError> {
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    for attr in known_attributes(&config.values) {
+        println!("{attr}:{attr}");
+    }
+    Ok(())
+}
+
+fn colors_disabled_message() -> &'static str {
+    "Color is currently turned off in your .taskrc file.  To enable color, remove the line 'color=off', or change the 'off' to 'on'."
+}
+
+async fn colors(
+    client: &ApiClient,
+    parsed: &ParsedArgs,
+    rc: &[(&str, String)],
+) -> Result<(), CliError> {
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    let config = &config.values;
+    if !render::colors_enabled(config) {
+        println!("{}", colors_disabled_message());
+        return Ok(());
+    }
+    let legend = parsed
+        .command_args
+        .iter()
+        .any(|word| word.to_ascii_lowercase().contains("legend"));
+    if legend {
+        println!("\nHere are the colors currently in use:");
+        let entries: Vec<(&String, &String)> = config
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("color") && key.as_str() != "color" && key.as_str() != "_forcecolor"
+            })
+            .collect();
+        let key_width = entries
+            .iter()
+            .map(|(k, _)| k.len())
+            .max()
+            .unwrap_or(5)
+            .max("Color".len());
+        let value_width = entries
+            .iter()
+            .map(|(_, v)| v.len())
+            .max()
+            .unwrap_or(10)
+            .max("Definition".len());
+        println!("{:<key_width$} {:<value_width$}", "Color", "Definition");
+        for (key, value) in entries {
+            let key_cell = format!("{:<key_width$}", key);
+            let value_cell = format!("{:<value_width$}", value);
+            let key_text = render::colorize_named(config, key, &key_cell);
+            let value_text = if value.trim().is_empty() {
+                value_cell
+            } else {
+                render::colorize_named(config, key, &value_cell)
+            };
+            println!("{key_text} {value_text}");
+        }
+        println!();
+    } else if !parsed.command_args.is_empty() {
+        let swatch = parsed.command_args.join(" ");
+        println!("\nUse this command to see how colors are displayed by your terminal.\n");
+        println!("16-color usage (supports underline, bold text, bright background):");
+        println!(
+            "  {}",
+            render::colorize_with_spec(
+                "black on bright yellow",
+                "task color black on bright yellow"
+            )
+        );
+        println!(
+            "  {}",
+            render::colorize_with_spec(
+                "underline cyan on bright blue",
+                "task color underline cyan on bright blue"
+            )
+        );
+        println!("\n256-color usage (supports underline):");
+        println!(
+            "  {}",
+            render::colorize_with_spec("color214 on color202", "task color color214 on color202")
+        );
+        println!(
+            "  {}",
+            render::colorize_with_spec("rgb150 on rgb020", "task color rgb150 on rgb020")
+        );
+        println!(
+            "  {}",
+            render::colorize_with_spec(
+                "underline grey10 on grey3",
+                "task color underline grey10 on grey3"
+            )
+        );
+        println!(
+            "  {}",
+            render::colorize_with_spec("red on color173", "task color red on color173")
+        );
+        println!(
+            "\nYour sample:\n\n  {}\n",
+            render::colorize_with_spec(&swatch, &format!("task color {swatch}"))
+        );
+    } else {
+        print_color_palette();
+    }
+    Ok(())
+}
+
+fn print_color_palette() {
+    println!("\nBasic colors");
+    let foregrounds = [
+        "black", "red", "blue", "green", "magenta", "cyan", "yellow", "white",
+    ];
+    let mut row = String::from(" ");
+    for color in foregrounds {
+        row.push_str(&render::colorize_with_spec(color, &format!(" {color} ")));
+        row.push(' ');
+    }
+    println!("{row}");
+    let backgrounds = [
+        ("white on black", " black "),
+        ("white on red", " red "),
+        ("white on blue", " blue "),
+        ("black on green", " green "),
+        ("black on magenta", " magenta "),
+        ("black on cyan", " cyan "),
+        ("black on yellow", " yellow "),
+        ("black on white", " white "),
+    ];
+    let mut row = String::from(" ");
+    for (spec, label) in backgrounds {
+        row.push_str(&render::colorize_with_spec(spec, label));
+        row.push(' ');
+    }
+    println!("{row}\n");
+
+    println!("Effects");
+    let effects = [
+        ("red", " red "),
+        ("bold red", " bold red "),
+        ("underline on blue", " underline on blue "),
+        ("black on green", " on green "),
+        ("black on bright green", " on bright green "),
+        ("inverse", " inverse "),
+    ];
+    let mut row = String::from(" ");
+    for (spec, label) in effects {
+        row.push_str(&render::colorize_with_spec(spec, label));
+        row.push(' ');
+    }
+    println!("{row}\n");
+
+    println!("color0 - color15");
+    println!("  0 1 2 . . .");
+    for row in 0..2 {
+        let mut line = String::from("  ");
+        for col in 0..8 {
+            let n = row * 8 + col;
+            line.push_str(&render::colorize_with_spec(&format!("on color{n}"), "  "));
+        }
+        println!("{line}");
+    }
+    println!("          . . . 15\n");
+
+    println!("Color cube rgb000 - rgb555 (also color16 - color231)");
+    for g in 0..6 {
+        let mut line = format!(" {g}");
+        for r in 0..6 {
+            for b in 0..6 {
+                line.push_str(&render::colorize_with_spec(
+                    &format!("on rgb{r}{g}{b}"),
+                    "  ",
+                ));
+            }
+        }
+        println!("{line}");
+    }
+    println!();
+
+    println!("Gray ramp gray0 - gray23 (also color232 - color255)");
+    println!("  0 1 2 . . .                             . . . 23");
+    let mut line = String::from("  ");
+    for n in 0..24 {
+        line.push_str(&render::colorize_with_spec(&format!("on gray{n}"), "  "));
+    }
+    println!("{line}\n");
+    println!("Try running 'task color white on red'.\n");
+}
+
+struct CommandInfo {
+    name: &'static str,
+    category: &'static str,
+    rw: &'static str,
+    id: bool,
+    gc: bool,
+    recur: bool,
+    context: bool,
+    filter: bool,
+    mods: bool,
+    misc: bool,
+    description: &'static str,
+}
+
+const COMMAND_INFO: &[CommandInfo] = &[
+    CommandInfo {
+        name: "_aliases",
+        category: "internal",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Generates a list of all aliases, for autocompletion purposes",
+    },
+    CommandInfo {
+        name: "_get",
+        category: "internal",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "DOM accessor",
+    },
+    CommandInfo {
+        name: "_unique",
+        category: "internal",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Generates lists of unique attribute values",
+    },
+    CommandInfo {
+        name: "_urgency",
+        category: "internal",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Displays the urgency measure of a task",
+    },
+    CommandInfo {
+        name: "_zshattributes",
+        category: "internal",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Generates a list of all attributes, for zsh autocompletion purposes",
+    },
+    CommandInfo {
+        name: "active",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks that are currently active",
+    },
+    CommandInfo {
+        name: "add",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: false,
+        mods: true,
+        misc: false,
+        description: "Adds a new task",
+    },
+    CommandInfo {
+        name: "aliases",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Generates a list of all aliases",
+    },
+    CommandInfo {
+        name: "all",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks",
+    },
+    CommandInfo {
+        name: "annotate",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Adds an annotation to an existing task",
+    },
+    CommandInfo {
+        name: "append",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Appends text to an existing task description",
+    },
+    CommandInfo {
+        name: "attributes",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Generates a list of all attributes",
+    },
+    CommandInfo {
+        name: "blocked",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows tasks that are blocked",
+    },
+    CommandInfo {
+        name: "blocking",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows tasks that are blocking others",
+    },
+    CommandInfo {
+        name: "burndown.annual",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows an annual burndown chart",
+    },
+    CommandInfo {
+        name: "burndown.daily",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a daily burndown chart",
+    },
+    CommandInfo {
+        name: "burndown.monthly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a monthly burndown chart",
+    },
+    CommandInfo {
+        name: "burndown.weekly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a weekly burndown chart",
+    },
+    CommandInfo {
+        name: "calc",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Calculator",
+    },
+    CommandInfo {
+        name: "calendar",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Shows a calendar",
+    },
+    CommandInfo {
+        name: "color",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "All colors, a sample, or a legend",
+    },
+    CommandInfo {
+        name: "colors",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "All colors, a sample, or a legend",
+    },
+    CommandInfo {
+        name: "columns",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Displays column metadata",
+    },
+    CommandInfo {
+        name: "commands",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Generates a list of all commands, with behavior details",
+    },
+    CommandInfo {
+        name: "completed",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all completed tasks",
+    },
+    CommandInfo {
+        name: "config",
+        category: "config",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Change settings in the task configuration",
+    },
+    CommandInfo {
+        name: "context",
+        category: "context",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Set and define contexts",
+    },
+    CommandInfo {
+        name: "count",
+        category: "report",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Counts matching tasks",
+    },
+    CommandInfo {
+        name: "custom",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Runs a configured custom report",
+    },
+    CommandInfo {
+        name: "delete",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Deletes the specified task",
+    },
+    CommandInfo {
+        name: "denotate",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Deletes an annotation",
+    },
+    CommandInfo {
+        name: "diagnostics",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Platform, build and environment details",
+    },
+    CommandInfo {
+        name: "done",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Marks the specified task as completed",
+    },
+    CommandInfo {
+        name: "duplicate",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Duplicates the specified tasks",
+    },
+    CommandInfo {
+        name: "edit",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Launches an editor and allows modification of the selected tasks",
+    },
+    CommandInfo {
+        name: "execute",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Executes an external command",
+    },
+    CommandInfo {
+        name: "export",
+        category: "operation",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Exports tasks in JSON format",
+    },
+    CommandInfo {
+        name: "get",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "DOM accessor",
+    },
+    CommandInfo {
+        name: "ghistory.annual",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a graphical annual history",
+    },
+    CommandInfo {
+        name: "ghistory.daily",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a graphical daily history",
+    },
+    CommandInfo {
+        name: "ghistory.monthly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a graphical monthly history",
+    },
+    CommandInfo {
+        name: "ghistory.weekly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a graphical weekly history",
+    },
+    CommandInfo {
+        name: "help",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Displays this usage help text",
+    },
+    CommandInfo {
+        name: "history.annual",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows an annual history",
+    },
+    CommandInfo {
+        name: "history.daily",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a daily history",
+    },
+    CommandInfo {
+        name: "history.monthly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a monthly history",
+    },
+    CommandInfo {
+        name: "history.weekly",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a weekly history",
+    },
+    CommandInfo {
+        name: "ids",
+        category: "misc",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows the IDs of matching tasks, as a range",
+    },
+    CommandInfo {
+        name: "import",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Imports JSON files",
+    },
+    CommandInfo {
+        name: "info",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Shows server information",
+    },
+    CommandInfo {
+        name: "list",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks",
+    },
+    CommandInfo {
+        name: "log",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: true,
+        misc: false,
+        description: "Adds a new task that is already completed",
+    },
+    CommandInfo {
+        name: "logo",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Displays the Taskwarrior logo",
+    },
+    CommandInfo {
+        name: "long",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks with extra information",
+    },
+    CommandInfo {
+        name: "ls",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks in a compact format",
+    },
+    CommandInfo {
+        name: "minimal",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all tasks in a minimal format",
+    },
+    CommandInfo {
+        name: "modify",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: true,
+        misc: false,
+        description: "Modifies the existing task with new values",
+    },
+    CommandInfo {
+        name: "newest",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows the newest tasks",
+    },
+    CommandInfo {
+        name: "news",
+        category: "misc",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Displays news about the recent releases",
+    },
+    CommandInfo {
+        name: "next",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows the most urgent tasks",
+    },
+    CommandInfo {
+        name: "oldest",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows the oldest tasks",
+    },
+    CommandInfo {
+        name: "overdue",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all overdue tasks",
+    },
+    CommandInfo {
+        name: "prepend",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Prepends text to an existing task description",
+    },
+    CommandInfo {
+        name: "projects",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Shows all project names used",
+    },
+    CommandInfo {
+        name: "purge",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Removes the specified tasks from the data files",
+    },
+    CommandInfo {
+        name: "ready",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all ready tasks",
+    },
+    CommandInfo {
+        name: "recurring",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all recurring tasks",
+    },
+    CommandInfo {
+        name: "reports",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Lists all supported reports",
+    },
+    CommandInfo {
+        name: "show",
+        category: "config",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: true,
+        description: "Shows all configuration settings or subsets",
+    },
+    CommandInfo {
+        name: "start",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Marks specified task as started",
+    },
+    CommandInfo {
+        name: "stats",
+        category: "report",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows task database statistics",
+    },
+    CommandInfo {
+        name: "stop",
+        category: "operation",
+        rw: "RW",
+        id: true,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Removes the start time from a task",
+    },
+    CommandInfo {
+        name: "summary",
+        category: "report",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows a report of task status by project",
+    },
+    CommandInfo {
+        name: "sync",
+        category: "misc",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Synchronizes data",
+    },
+    CommandInfo {
+        name: "tags",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Shows a list of all tags used",
+    },
+    CommandInfo {
+        name: "timesheet",
+        category: "graphs",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows completed tasks in a timesheet",
+    },
+    CommandInfo {
+        name: "udas",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Shows all the defined UDA details",
+    },
+    CommandInfo {
+        name: "unblocked",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows tasks that are not blocked",
+    },
+    CommandInfo {
+        name: "undo",
+        category: "operation",
+        rw: "RW",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Reverts the most recent change to a task",
+    },
+    CommandInfo {
+        name: "unique",
+        category: "metadata",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: true,
+        description: "Generates lists of unique attribute values",
+    },
+    CommandInfo {
+        name: "urgency",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: true,
+        recur: false,
+        context: false,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Displays the urgency measure of a task",
+    },
+    CommandInfo {
+        name: "uuids",
+        category: "misc",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows the UUIDs of matching tasks, as a comma-separated list",
+    },
+    CommandInfo {
+        name: "version",
+        category: "metadata",
+        rw: "RO",
+        id: false,
+        gc: false,
+        recur: false,
+        context: false,
+        filter: false,
+        mods: false,
+        misc: false,
+        description: "Shows the Taskwarrior version number",
+    },
+    CommandInfo {
+        name: "waiting",
+        category: "report",
+        rw: "RO",
+        id: true,
+        gc: true,
+        recur: true,
+        context: true,
+        filter: true,
+        mods: false,
+        misc: false,
+        description: "Shows all waiting tasks",
+    },
+];
+
+fn commands_table(_parsed: &ParsedArgs) -> Result<(), CliError> {
+    let headers: Vec<String> = [
+        "Command",
+        "Category",
+        "R/W",
+        "ID",
+        "GC",
+        "Recur",
+        "Context",
+        "Filter",
+        "Mods",
+        "Misc",
+        "Description",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let rows: Vec<Vec<String>> = COMMAND_INFO
+        .iter()
+        .map(|cmd| {
+            vec![
+                cmd.name.to_string(),
+                cmd.category.to_string(),
+                cmd.rw.to_string(),
+                if cmd.id { "ID".into() } else { String::new() },
+                if cmd.gc { "GC".into() } else { String::new() },
+                if cmd.recur {
+                    "Recur".into()
+                } else {
+                    String::new()
+                },
+                if cmd.context {
+                    "Ctxt".into()
+                } else {
+                    String::new()
+                },
+                if cmd.filter {
+                    "Filt".into()
+                } else {
+                    String::new()
+                },
+                if cmd.mods {
+                    "Mods".into()
+                } else {
+                    String::new()
+                },
+                if cmd.misc {
+                    "Misc".into()
+                } else {
+                    String::new()
+                },
+                cmd.description.to_string(),
+            ]
+        })
+        .collect();
+    println!();
+    print!("{}", render::render_rows(&headers, &rows, &[false; 11]));
+    println!();
+    Ok(())
+}
+
+async fn fetch_meta_tasks(
+    client: &ApiClient,
+    filter: &str,
+    rc: &[(&str, String)],
+) -> Result<Vec<Task>, CliError> {
+    let mut tasks = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut body = Map::new();
+        if !filter.is_empty() {
+            body.insert("filter".into(), Value::String(filter.to_string()));
+        }
+        body.insert("sort".into(), Value::String("id+".into()));
+        body.insert("limit".into(), json!(1000));
+        body.insert("context".into(), Value::String("none".into()));
+        if let Some(cursor) = &cursor {
+            body.insert("cursor".into(), Value::String(cursor.clone()));
+        }
+        let (result, _): (TaskQueryResult, _) = client
+            .request_json("QUERY", "/tasks", rc, Some(&Value::Object(body)), &[])
+            .await?;
+        tasks.extend(result.tasks);
+        match result.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(tasks)
+}
+
+fn format_variant_real(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let abs = value.abs();
+    let exponent = abs.log10().floor() as i32;
+    let decimals = (5 - exponent).max(0) as usize;
+    let text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
+fn parse_dom_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn format_dom_datetime(raw: &str) -> String {
+    match parse_dom_datetime(raw) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string(),
+        None => raw.to_string(),
+    }
+}
+
+fn epoch_string(raw: &str) -> Option<String> {
+    parse_dom_datetime(raw).map(|dt| dt.timestamp().to_string())
+}
+
+const DATE_ATTRIBUTES: &[&str] = &[
+    "due",
+    "scheduled",
+    "wait",
+    "until",
+    "entry",
+    "modified",
+    "start",
+    "end",
+];
+
+fn is_date_attribute(name: &str) -> bool {
+    DATE_ATTRIBUTES.contains(&name)
+}
+
+fn is_date_part(part: &str) -> bool {
+    matches!(
+        part,
+        "year" | "month" | "day" | "week" | "weekday" | "julian" | "hour" | "minute" | "second"
+    )
+}
+
+fn date_part(raw: &str, part: &str) -> String {
+    use chrono::{Datelike, Timelike};
+    let Some(dt) = parse_dom_datetime(raw) else {
+        return String::new();
+    };
+    let local = dt.with_timezone(&chrono::Local);
+    match part {
+        "year" => local.year().to_string(),
+        "month" => local.month().to_string(),
+        "day" => local.day().to_string(),
+        "week" => local.format("%U").to_string(),
+        "weekday" => local.weekday().num_days_from_sunday().to_string(),
+        "julian" => local.ordinal().to_string(),
+        "hour" => local.hour().to_string(),
+        "minute" => local.minute().to_string(),
+        "second" => local.second().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn task_date_field<'a>(task: &'a Task, attr: &str) -> Option<&'a str> {
+    match attr {
+        "due" => task.due.as_deref(),
+        "scheduled" => task.scheduled.as_deref(),
+        "wait" => task.wait.as_deref(),
+        "until" => task.until.as_deref(),
+        "entry" => Some(task.entry.as_str()),
+        "modified" => Some(task.modified.as_str()),
+        "start" => task.start.as_deref(),
+        "end" => task.end.as_deref(),
+        _ => None,
+    }
+}
+
+fn json_scalar_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn format_date_epoch(raw: &str) -> String {
+    epoch_string(raw).unwrap_or_else(|| raw.to_string())
+}
+
+#[derive(Debug)]
+enum DomPath {
+    Attr(String),
+    Tag(String),
+    DatePart(String, String),
+    AnnotationCount,
+    AnnotationField(usize, String),
+    AnnotationDatePart(usize, String),
+}
+
+fn parse_attribute_path(segments: &[&str], known: &[String]) -> Option<DomPath> {
+    let canonical = |name: &str| -> Option<String> {
+        let lower = name.to_ascii_lowercase();
+        if known.iter().any(|k| k == &lower) {
+            Some(lower)
+        } else {
+            None
+        }
+    };
+    match segments {
+        [attr] => canonical(attr).map(DomPath::Attr),
+        [attr, rest] if attr.eq_ignore_ascii_case("tags") => {
+            Some(DomPath::Tag((*rest).to_string()))
+        }
+        [attr, rest]
+            if attr.eq_ignore_ascii_case("annotations") && rest.eq_ignore_ascii_case("count") =>
+        {
+            Some(DomPath::AnnotationCount)
+        }
+        [attr, part] if is_date_part(&part.to_ascii_lowercase()) => {
+            let attr = canonical(attr)?;
+            if is_date_attribute(&attr) {
+                Some(DomPath::DatePart(attr, part.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        }
+        [attr, index, field]
+            if attr.eq_ignore_ascii_case("annotations")
+                && matches!(field.to_ascii_lowercase().as_str(), "entry" | "description") =>
+        {
+            let n: usize = index.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some(DomPath::AnnotationField(n, field.to_ascii_lowercase()))
+        }
+        [attr, index, entry, part]
+            if attr.eq_ignore_ascii_case("annotations")
+                && entry.eq_ignore_ascii_case("entry")
+                && is_date_part(&part.to_ascii_lowercase()) =>
+        {
+            let n: usize = index.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some(DomPath::AnnotationDatePart(n, part.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    token.len() >= 8
+        && token.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && token.chars().any(|c| c.is_ascii_digit())
+}
+
+fn resolve_task_dom(task: &Task, path: &DomPath, known: &[String]) -> String {
+    match path {
+        DomPath::Attr(attr) => match attr.as_str() {
+            "id" => task.id.to_string(),
+            "uuid" => task.uuid.clone(),
+            "description" => task.description.clone(),
+            "status" => match task.status {
+                Status::Waiting => "pending".to_string(),
+                other => other.as_str().to_string(),
+            },
+            "urgency" => format_variant_real(task.urgency),
+            "tags" => {
+                let mut tags = task.tags.clone();
+                tags.sort();
+                tags.join(",")
+            }
+            "depends" => task.depends.join(","),
+            "project" => task.project.clone().unwrap_or_default(),
+            "priority" => task.priority.clone().unwrap_or_default(),
+            "recur" => task.recur.clone().unwrap_or_default(),
+            "rtype" => task.rtype.clone().unwrap_or_default(),
+            "mask" => task.mask.clone().unwrap_or_default(),
+            "parent" => task.parent.clone().unwrap_or_default(),
+            "imask" => task.imask.map(|v| v.to_string()).unwrap_or_default(),
+            attr if is_date_attribute(attr) => task_date_field(task, attr)
+                .map(format_dom_datetime)
+                .unwrap_or_default(),
+            attr if known.iter().any(|k| k == attr) => {
+                if let Some(value) = task.udas.get(attr) {
+                    json_scalar_to_string(value)
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        },
+        DomPath::Tag(name) => {
+            if task.tags.iter().any(|tag| tag == name) {
+                name.clone()
+            } else {
+                String::new()
+            }
+        }
+        DomPath::DatePart(attr, part) => task_date_field(task, attr)
+            .map(|raw| date_part(raw, part))
+            .unwrap_or_default(),
+        DomPath::AnnotationCount => task.annotations.len().to_string(),
+        DomPath::AnnotationField(index, field) => {
+            let Some(annotation) = task.annotations.get(index.saturating_sub(1)) else {
+                return String::new();
+            };
+            match field.as_str() {
+                "description" => annotation.description.clone(),
+                "entry" => format_dom_datetime(&annotation.entry),
+                _ => String::new(),
+            }
+        }
+        DomPath::AnnotationDatePart(index, part) => {
+            let Some(annotation) = task.annotations.get(index.saturating_sub(1)) else {
+                return String::new();
+            };
+            date_part(&annotation.entry, part)
+        }
+    }
+}
+
+async fn dom_get(
+    client: &ApiClient,
+    parsed: &ParsedArgs,
+    rc: &[(&str, String)],
+) -> Result<(), CliError> {
+    if parsed.command_args.is_empty() {
+        return Err(CliError::new("No DOM reference specified."));
+    }
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    let known = known_attributes(&config.values);
+    let mut needs_tasks = false;
+    for reference in &parsed.command_args {
+        if let Some((first, rest)) = reference.split_once('.') {
+            if (first.parse::<i64>().is_ok() || is_uuid_like(first)) && !rest.is_empty() {
+                needs_tasks = true;
+            }
+        }
+    }
+    let tasks = if needs_tasks {
+        fetch_all_tasks(client, rc).await?
+    } else {
+        Vec::new()
+    };
+    let mut results = Vec::new();
+    for reference in &parsed.command_args {
+        let value = resolve_dom_reference(reference, &config.values, &known, &tasks)?;
+        results.push(value);
+    }
+    println!("{}", results.join(" "));
+    Ok(())
+}
+
+fn resolve_dom_reference(
+    reference: &str,
+    config: &std::collections::BTreeMap<String, String>,
+    known: &[String],
+    tasks: &[Task],
+) -> Result<String, CliError> {
+    if let Some(key) = reference.strip_prefix("rc.") {
+        if !key.is_empty() {
+            return Ok(config.get(key).cloned().unwrap_or_default());
+        }
+    }
+    if let Some(rest) = reference.strip_prefix("tw.") {
+        if !rest.is_empty() {
+            return Ok(match rest {
+                "version" => env!("CARGO_PKG_VERSION").to_string(),
+                "syncneeded" => "0".to_string(),
+                "width" => config
+                    .get("defaultwidth")
+                    .cloned()
+                    .unwrap_or_else(|| "80".to_string()),
+                "height" => config
+                    .get("defaultheight")
+                    .cloned()
+                    .unwrap_or_else(|| "24".to_string()),
+                _ => String::new(),
+            });
+        }
+    }
+    if let Some(rest) = reference.strip_prefix("system.") {
+        if !rest.is_empty() {
+            return Ok(match rest {
+                "version" => "taskpacifist".to_string(),
+                "os" => std::env::consts::OS.to_string(),
+                _ => String::new(),
+            });
+        }
+    }
+    if let Some(rest) = reference.strip_prefix("context.") {
+        if !rest.is_empty() {
+            return Ok(match rest {
+                "program" => std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .unwrap_or_else(|| "tp".to_string()),
+                "width" => config
+                    .get("defaultwidth")
+                    .cloned()
+                    .unwrap_or_else(|| "80".to_string()),
+                "height" => config
+                    .get("defaultheight")
+                    .cloned()
+                    .unwrap_or_else(|| "24".to_string()),
+                _ => String::new(),
+            });
+        }
+    }
+    if let Some((first, rest)) = reference.split_once('.') {
+        if let Ok(id) = first.parse::<i64>() {
+            let Some(path) = parse_attribute_path(&rest.split('.').collect::<Vec<_>>(), known)
+            else {
+                return Err(CliError::new(format!(
+                    "'{reference}' is not a DOM reference."
+                )));
+            };
+            let Some(task) = tasks.iter().find(|task| task.id == id) else {
+                return Ok(String::new());
+            };
+            return Ok(resolve_task_dom(task, &path, known));
+        }
+        if is_uuid_like(first) {
+            let Some(path) = parse_attribute_path(&rest.split('.').collect::<Vec<_>>(), known)
+            else {
+                return Err(CliError::new(format!(
+                    "'{reference}' is not a DOM reference."
+                )));
+            };
+            let Some(task) = tasks
+                .iter()
+                .find(|task| task.uuid.eq_ignore_ascii_case(first))
+            else {
+                return Ok(String::new());
+            };
+            return Ok(resolve_task_dom(task, &path, known));
+        }
+    }
+    let lower = reference.to_ascii_lowercase();
+    if known.iter().any(|attr| attr == &lower) {
+        return Ok(String::new());
+    }
+    if reference.chars().all(|c| c.is_ascii_digit()) {
+        return Err(CliError::new("No DOM reference specified."));
+    }
+    Err(CliError::new(format!(
+        "'{reference}' is not a DOM reference."
+    )))
+}
+
+async fn unique_values(
+    client: &ApiClient,
+    parsed: &ParsedArgs,
+    rc: &[(&str, String)],
+) -> Result<(), CliError> {
+    let Some(attribute) = parsed.command_args.first() else {
+        return Err(CliError::new(
+            "An attribute must be specified.  See 'task _columns'.",
+        ));
+    };
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    let known = known_attributes(&config.values);
+    let canonical = attribute.to_ascii_lowercase();
+    if !known.iter().any(|name| name == &canonical) {
+        return Err(CliError::new("You must specify an attribute or UDA."));
+    }
+    let filter = translate_filter_tokens(&parsed.filter_tokens);
+    let tasks = fetch_meta_tasks(client, &filter, rc).await?;
+    let mut values = std::collections::BTreeSet::new();
+    for task in &tasks {
+        let value = match canonical.as_str() {
+            "id" => {
+                if matches!(task.status, Status::Completed | Status::Deleted) {
+                    None
+                } else {
+                    Some(task.id.to_string())
+                }
+            }
+            "description" => Some(task.description.clone()),
+            "project" => nonempty(task.project.clone()),
+            "priority" => nonempty(task.priority.clone()),
+            "recur" => nonempty(task.recur.clone()),
+            "rtype" => nonempty(task.rtype.clone()),
+            "mask" => nonempty(task.mask.clone()),
+            "parent" => nonempty(task.parent.clone()),
+            "imask" => task.imask.map(|v| v.to_string()),
+            "status" => Some(match task.status {
+                Status::Waiting => "pending".to_string(),
+                other => other.as_str().to_string(),
+            }),
+            "uuid" => Some(task.uuid.clone()),
+            "tags" => {
+                if task.tags.is_empty() {
+                    None
+                } else {
+                    let mut tags = task.tags.clone();
+                    tags.sort();
+                    Some(tags.join(","))
+                }
+            }
+            "depends" => {
+                if task.depends.is_empty() {
+                    None
+                } else {
+                    Some(task.depends.join(","))
+                }
+            }
+            "urgency" => None,
+            attr if is_date_attribute(attr) => task_date_field(task, attr).map(format_date_epoch),
+            attr if known.iter().any(|name| name == attr) => task
+                .udas
+                .get(attr)
+                .map(json_scalar_to_string)
+                .and_then(|v| if v.is_empty() { None } else { Some(v) }),
+            _ => None,
+        };
+        if let Some(value) = value {
+            values.insert(value);
+        }
+    }
+    for value in values {
+        println!("{value}");
+    }
+    Ok(())
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
+}
+
+async fn urgency_report(
+    client: &ApiClient,
+    parsed: &ParsedArgs,
+    rc: &[(&str, String)],
+) -> Result<(), CliError> {
+    let filter = translate_filter_tokens(&parsed.filter_tokens);
+    let tasks = fetch_meta_tasks(client, &filter, rc).await?;
+    if tasks.is_empty() {
+        return Err(CliError::new("No tasks specified."));
+    }
+    for task in &tasks {
+        println!(
+            "task {} urgency {}",
+            task.id,
+            format_variant_real(task.urgency)
+        );
+    }
+    Ok(())
+}
+
+async fn logo(client: &ApiClient, rc: &[(&str, String)]) -> Result<(), CliError> {
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    let config = &config.values;
+    if !render::colors_enabled(config) {
+        return Err(CliError::new(
+            "The logo command requires that color support is enabled.",
+        ));
+    }
+    static DATA: &[&str] = &[
+        ".........ABDEF",
+        ".......BDILNMM",
+        ".....ACJNLHFEE",
+        "....AFMMFDEEEE",
+        "...AFOIDEEEEDD",
+        "..AFOHDEEEDIOR",
+        "..DMIDEEEEOXXX",
+        ".BJMDEEEDMXXXX",
+        ".ENFEEEEFVXXXX",
+        "BILDEEEEJXXXXX",
+        "DLHEEEEDLXXXXX",
+        "GMFEEEEDKXXXXX",
+        "GMEEEEEEGTIKOR",
+        "GMEEEEEEETODDD",
+        "GMEEEEEEETXRGE",
+        "GMEEEEEEFVXXSE",
+        "ENFEEEEEHWXXUE",
+        "CLHEEEEDLXXXUE",
+        "AILDEEEDRXXXUE",
+        ".DNFEEEEPXXXUE",
+        ".BJMDEEEEPXXUE",
+        "..DMIDEEEDLXUE",
+        "..AFOHDEEEDHME",
+        "...AFOIDEEEEDE",
+        "....AFMMFDEEEE",
+        ".....ACJNLHFEE",
+        ".......BDILNMM",
+        ".........ABDEF",
+    ];
+    let indent: usize = config
+        .get("indent.report")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let prefix = " ".repeat(indent);
+    println!();
+    for line in DATA {
+        let mut out = String::from(&prefix);
+        for ch in line.chars() {
+            if ch == '.' {
+                out.push_str("  ");
+            } else {
+                let value = (ch as u32) + 167;
+                out.push_str(&format!("\x1b[48;5;{value}m  \x1b[0m"));
+            }
+        }
+        for ch in line.chars().rev() {
+            if ch == '.' {
+                out.push_str("  ");
+            } else {
+                let value = (ch as u32) + 167;
+                out.push_str(&format!("\x1b[48;5;{value}m  \x1b[0m"));
+            }
+        }
+        println!("{out}");
+    }
+    println!();
+    Ok(())
+}
+
+fn news(_parsed: &ParsedArgs) -> Result<(), CliError> {
+    println!("Taskpacifist news\n");
+    println!("You are up to date!\n");
+    println!("Taskpacifist is a remote, Taskwarrior-compatible task manager.");
     Ok(())
 }

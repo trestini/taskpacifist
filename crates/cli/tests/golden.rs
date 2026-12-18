@@ -829,3 +829,87 @@ async fn golden_search_case_sensitivity_matches_taskwarrior() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_metadata_and_inspection_commands_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-meta").await else {
+        return;
+    };
+    golden.both_add(&[
+        "Buy",
+        "Milk",
+        "project:Work",
+        "+TagTwo",
+        "+TagOne",
+        "priority:H",
+        "due:2026-12-25",
+    ]);
+    golden.both_add(&["Call", "Mom", "project:Home"]);
+    golden.both_ok(&["1", "annotate", "First", "note"]);
+    golden.both_ok(&["1", "annotate", "Second", "note"]);
+
+    let compare = |args: &[&str]| {
+        let real = golden.real(args);
+        let ours = golden.ours(args);
+        assert!(
+            real.status.success(),
+            "real {args:?} failed: {}",
+            String::from_utf8_lossy(&real.stderr)
+        );
+        assert!(
+            ours.status.success(),
+            "ours {args:?} failed: {}",
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&real.stdout),
+            "args {args:?}"
+        );
+    };
+
+    compare(&["_aliases"]);
+    compare(&["_zshattributes"]);
+    compare(&["_unique", "project"]);
+    compare(&["_unique", "description"]);
+    compare(&["_unique", "id"]);
+    compare(&["_unique", "tags"]);
+    compare(&["_unique", "priority"]);
+    compare(&["_unique", "status"]);
+    compare(&["project:Work", "_unique", "project"]);
+    compare(&[
+        "_get",
+        "1.description",
+        "1.project",
+        "1.id",
+        "1.status",
+        "1.tags",
+        "1.tags.TagOne",
+        "1.due",
+        "1.due.year",
+        "1.due.month",
+        "1.due.day",
+        "1.due.weekday",
+        "1.annotations.count",
+        "1.annotations.1.description",
+        "1.annotations.2.description",
+        "2.project",
+    ]);
+    compare(&["_get", "rc.sort"]);
+
+    let real = golden.real(&["_urgency"]);
+    let ours = golden.ours(&["_urgency"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    let mut real_lines: Vec<String> = String::from_utf8_lossy(&real.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut our_lines: Vec<String> = String::from_utf8_lossy(&ours.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    real_lines.sort();
+    our_lines.sort();
+    assert_eq!(our_lines, real_lines, "_urgency output");
+}

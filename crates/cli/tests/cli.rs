@@ -579,3 +579,141 @@ async fn cli_custom_aliases_and_custom_reports() {
 
     handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_metadata_and_inspection_commands() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(
+        &url,
+        &[
+            "add",
+            "Buy",
+            "Milk",
+            "project:Work",
+            "+TagOne",
+            "priority:H",
+            "due:2026-12-25",
+        ],
+    );
+    run_ok(&url, &["add", "Call", "Mom", "project:Home"]);
+    run_ok(&url, &["1", "annotate", "First", "note"]);
+    run_ok(&url, &["1", "annotate", "Second", "note"]);
+
+    let out = run_ok(&url, &["aliases"]);
+    for alias in ["rm", "history", "ghistory", "burndown"] {
+        assert!(out.lines().any(|line| line == alias), "{out}");
+    }
+    let out = run_ok(&url, &["_aliases"]);
+    assert!(out.lines().any(|line| line == "rm"), "{out}");
+
+    let out = run_ok(&url, &["attributes"]);
+    assert!(out.contains("description:description"), "{out}");
+    assert!(out.contains("project:project"), "{out}");
+    assert!(out.contains("urgency:urgency"), "{out}");
+    let out = run_ok(&url, &["config", "uda.estimate.type", "numeric"]);
+    assert!(out.contains("Configuration updated."), "{out}");
+    let out = run_ok(&url, &["_zshattributes"]);
+    assert!(out.contains("estimate:estimate"), "{out}");
+
+    let out = run_ok(&url, &["commands"]);
+    for header in ["Command", "Category", "R/W", "Description"] {
+        assert!(out.contains(header), "{out}");
+    }
+    assert!(out.contains("history.weekly"), "{out}");
+    assert!(out.contains("add"), "{out}");
+
+    let out = run_ok(&url, &["rc.foo=bar", "_get", "rc.foo", "rc.missing"]);
+    assert_eq!(out.trim_end(), "bar");
+
+    let out = run_ok(
+        &url,
+        &[
+            "_get",
+            "1.description",
+            "1.project",
+            "1.id",
+            "1.status",
+            "1.tags",
+            "1.tags.TagOne",
+            "1.tags.Other",
+            "1.due",
+            "1.due.year",
+            "1.due.month",
+            "1.due.day",
+            "1.due.weekday",
+            "1.annotations.count",
+            "1.annotations.1.description",
+            "1.annotations.2.description",
+        ],
+    );
+    assert_eq!(
+        out.trim_end(),
+        "Buy Milk Work 1 pending TagOne TagOne  2026-12-25T00:00:00 2026 12 25 5 2 First note Second note"
+    );
+
+    let failed = task(&url, &["_get", "1.nope"]);
+    assert!(!failed.status.success());
+    let failed = task(&url, &["_get"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("No DOM reference specified."));
+
+    let out = run_ok(&url, &["_unique", "project"]);
+    assert_eq!(out, "Home\nWork\n");
+    let out = run_ok(&url, &["project:Work", "_unique", "project"]);
+    assert_eq!(out, "Work\n");
+    let out = run_ok(&url, &["_unique", "id"]);
+    assert_eq!(out, "1\n2\n");
+    let out = run_ok(&url, &["_unique", "tags"]);
+    assert_eq!(out, "TagOne\n");
+    let failed = task(&url, &["_unique"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("An attribute must be specified.  See 'task _columns'.")
+    );
+    let failed = task(&url, &["_unique", "nope"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("You must specify an attribute or UDA.")
+    );
+
+    let out = run_ok(&url, &["1", "_urgency"]);
+    assert!(out.starts_with("task 1 urgency "), "{out}");
+    assert_eq!(out.lines().count(), 1);
+    let failed = task(&url, &["project:nope", "_urgency"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("No tasks specified."));
+
+    let out = run_ok(&url, &["colors"]);
+    assert!(out.contains("Color is currently turned off"), "{out}");
+    let out = run_ok(&url, &["rc._forcecolor=on", "colors"]);
+    assert!(out.contains("Basic colors"), "{out}");
+    assert!(out.contains("Effects"), "{out}");
+    assert!(out.contains("color0 - color15"), "{out}");
+    assert!(out.contains("Color cube"), "{out}");
+    assert!(out.contains("Gray ramp"), "{out}");
+    let out = run_ok(&url, &["rc._forcecolor=on", "colors", "legend"]);
+    assert!(
+        out.contains("Here are the colors currently in use:"),
+        "{out}"
+    );
+    assert!(out.contains("color.active"), "{out}");
+    let out = run_ok(&url, &["rc._forcecolor=on", "color", "red", "on", "blue"]);
+    assert!(out.contains("Your sample:"), "{out}");
+    assert!(out.contains("\x1b["), "{out}");
+
+    let out = run_ok(&url, &["rc._forcecolor=on", "logo"]);
+    assert!(out.contains("\x1b[48;5;"), "{out}");
+    let failed = task(&url, &["rc.color=off", "logo"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("The logo command requires that color support is enabled.")
+    );
+
+    let out = run_ok(&url, &["news"]);
+    assert!(out.contains("You are up to date!"), "{out}");
+
+    handle.abort();
+}

@@ -72,8 +72,17 @@ pub enum Command {
     Version,
     Info,
     Help,
+    Aliases,
+    Attributes,
+    Colors,
+    Commands,
     Custom,
     CustomReport,
+    Get,
+    Unique,
+    Urgency,
+    Logo,
+    News,
 }
 
 impl Command {
@@ -144,7 +153,16 @@ impl Command {
             "show" => Some(Command::Show),
             "udas" | "_udas" => Some(Command::Udas),
             "diagnostics" => Some(Command::Diagnostics),
+            "aliases" | "_aliases" => Some(Command::Aliases),
+            "attributes" | "_zshattributes" => Some(Command::Attributes),
+            "color" | "colors" => Some(Command::Colors),
+            "commands" => Some(Command::Commands),
             "custom" => Some(Command::Custom),
+            "get" | "_get" => Some(Command::Get),
+            "unique" | "_unique" => Some(Command::Unique),
+            "urgency" | "_urgency" => Some(Command::Urgency),
+            "logo" => Some(Command::Logo),
+            "news" => Some(Command::News),
             "version" | "--version" => Some(Command::Version),
             "info" => Some(Command::Info),
             "help" | "--help" | "-h" => Some(Command::Help),
@@ -487,6 +505,38 @@ pub fn parse_args_with_config(
             command_args: vec![tokens[pos].clone()],
             rc_overrides,
         }),
+        Command::Aliases
+        | Command::Attributes
+        | Command::Colors
+        | Command::Commands
+        | Command::Get
+        | Command::Logo
+        | Command::News => {
+            let mut command_args = before;
+            command_args.extend(after);
+            Ok(ParsedArgs {
+                command,
+                filter_tokens: Vec::new(),
+                command_args,
+                rc_overrides,
+            })
+        }
+        Command::Unique => Ok(ParsedArgs {
+            command,
+            filter_tokens: before,
+            command_args: after,
+            rc_overrides,
+        }),
+        Command::Urgency => {
+            let mut filter_tokens = before;
+            filter_tokens.extend(after);
+            Ok(ParsedArgs {
+                command,
+                filter_tokens,
+                command_args: Vec::new(),
+                rc_overrides,
+            })
+        }
         Command::Undo
         | Command::Stats
         | Command::Summary

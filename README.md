@@ -100,7 +100,9 @@ Supported commands:
   `prepend`, `log`, `edit`, `undo`.
 - Metadata and configuration: `info`, `version`, `config`, `show`,
   `columns`, `reports`, `udas`, `projects`, `tags`, `context`, `ids`, `uuids`,
-  `diagnostics`.
+  `diagnostics`, `aliases`/`_aliases`, `attributes`/`_zshattributes`,
+  `commands`, `get`/`_get`, `unique`/`_unique`, `urgency`/`_urgency`,
+  `color`/`colors`, `logo`, `news`.
 - Analytics: `stats`, `summary`, `history.{daily,weekly,monthly,annual}`,
   `ghistory.{daily,weekly,monthly,annual}`,
   `burndown.{daily,weekly,monthly,annual}`, `timesheet`/`ts`, `calendar`/`cal`.

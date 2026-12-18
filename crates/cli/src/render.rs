@@ -86,7 +86,7 @@ pub fn format_vague(seconds: i64) -> String {
     }
 }
 
-fn format_real(value: f64) -> String {
+pub fn format_real(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
@@ -534,7 +534,10 @@ fn parse_color_code(token: &str) -> Option<TermColor> {
                 None
             } else if let Some(rest) = lower.strip_prefix("color") {
                 rest.parse::<u8>().ok().map(TermColor::Fixed)
-            } else if let Some(rest) = lower.strip_prefix("gray") {
+            } else if let Some(rest) = lower
+                .strip_prefix("gray")
+                .or_else(|| lower.strip_prefix("grey"))
+            {
                 rest.parse::<u8>()
                     .ok()
                     .map(|n| TermColor::Fixed((232u16 + n as u16).min(255) as u8))
@@ -568,7 +571,7 @@ fn parse_color_spec(value: &str) -> ColorSpec {
             i += 1;
             continue;
         }
-        if token == "reverse" {
+        if token == "reverse" || token == "inverse" {
             spec.reverse = true;
             i += 1;
             continue;
@@ -654,6 +657,16 @@ pub fn colorize_named(config: &ConfigMap, key: &str, text: &str) -> String {
     };
     let spec = parse_color_spec(value);
     let start = ansi_start(&spec);
+    if start.is_empty() {
+        text.to_string()
+    } else {
+        format!("{start}{text}\x1b[0m")
+    }
+}
+
+pub fn colorize_with_spec(spec: &str, text: &str) -> String {
+    let parsed = parse_color_spec(spec);
+    let start = ansi_start(&parsed);
     if start.is_empty() {
         text.to_string()
     } else {

@@ -1,0 +1,132 @@
+# Taskpacifist
+
+Remote, Taskwarrior-compatible task manager. The server is the source of truth;
+the CLI (`task` binary) is a thin HTTP client.
+
+- API contract: [`openapi.yaml`](./openapi.yaml) (OpenAPI 3.2.0)
+- Persistence: embedded [Turso Database](https://github.com/tursodatabase/turso)
+  via the `turso` crate (no SQLx)
+
+## Workspace
+
+- `crates/core` — domain model, date expressions, filter parser/evaluator,
+  urgency, virtual tags, sorting
+- `crates/api` — wire DTOs shared with the OpenAPI contract
+- `crates/server` — Axum HTTP server, Turso storage, handlers
+- `crates/cli` — Taskwarrior-style CLI (`task` binary) using the HTTP API
+
+## Running
+
+Server:
+
+```sh
+TASKPACIFIST_ADDR=127.0.0.1:8080 \
+TASKPACIFIST_DB=./taskpacifist.db \
+TASKPACIFIST_TOKEN=dev-token \
+TASKPACIFIST_TIMEZONE=America/Sao_Paulo \
+cargo run -p taskpacifist-server
+```
+
+CLI:
+
+```sh
+TASKPACIFIST_URL=http://127.0.0.1:8080 \
+TASKPACIFIST_TOKEN=dev-token \
+cargo run -p taskpacifist-cli --bin task -- list
+```
+
+Server environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TASKPACIFIST_ADDR` | `127.0.0.1:8080` | Listen address |
+| `TASKPACIFIST_DB` | `taskpacifist.db` | Turso database file (use `:memory:` for ephemeral) |
+| `TASKPACIFIST_TOKEN` | unset | Single bearer token mapped to profile `default` |
+| `TASKPACIFIST_TOKENS` | unset | Comma list of `token:profile` pairs |
+| `TASKPACIFIST_TIMEZONE` | `UTC` | Default IANA time zone |
+
+CLI environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TASKPACIFIST_URL` | `http://127.0.0.1:8080` | Server URL (`/v1` is appended when missing) |
+| `TASKPACIFIST_TOKEN` | unset | Bearer token sent to the server |
+
+If no tokens are configured on the server, authentication is disabled and
+requests use the `default` profile.
+
+## CLI commands
+
+The binary is named `task` and accepts Taskwarrior-style arguments:
+
+```sh
+task add Buy milk project:Home +errand due:tomorrow
+task list
+task next
+task 1 modify project:Work priority:H +urgent
+task 1 annotate waiting for supplier
+task 1 done
+task rc.confirmation=off 2 delete
+task 2 duplicate
+task 2 annotate waiting for supplier
+task 2 done
+task rc.confirmation=off 3 purge
+task undo
+task stats
+task summary
+task calendar 2026-12
+task timesheet
+task burndown
+task project:Work export
+task context define work project:Work && task context work
+task config report.list.sort due+,priority-
+task import tasks.json
+```
+
+Supported commands: `add`, `list`/`ls`, `next`, `ready`, `waiting`,
+`modify`, `done`/`complete`, `delete`/`rm`, `start`, `stop`, `annotate`,
+`denotate`, `duplicate`/`dup`, `purge`, `undo`, `stats`, `summary`, `history`,
+`calendar`/`cal`, `timesheet`/`ts`, `burndown`, `edit`, `sync`, `export`,
+`count`, `projects`, `tags`, `config`, `context`, `import`, `version`, `info`,
+`help`. `rc.key=value` overrides are accepted anywhere and forwarded as server
+request overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
+
+## Implemented API
+
+- `GET /v1/info`
+- `GET /v1/config`, `PATCH /v1/config` (with per-request `rc=key=value` overrides)
+- `POST /v1/tasks`, `GET|PATCH|DELETE /v1/tasks/{id}` with ETag / `If-Match` /
+  `If-None-Match`
+- `POST /v1/tasks/{id}/complete`, `/start`, `/stop`
+- `GET /v1/tasks` and `QUERY /v1/tasks` (Taskwarrior filter syntax or structured
+  JSON filter expressions, reports `list`/`next`/`ready`/`waiting`, sorting,
+  cursor pagination)
+- `QUERY /v1/count`
+- `QUERY /v1/export` (Taskwarrior JSON or NDJSON), `POST /v1/import`
+- `POST /v1/tasks/actions` — bulk complete/delete/start/stop/purge/modify/
+  annotate/denotate/duplicate with atomic (default) or best-effort execution
+- `POST /v1/tasks/{id}/duplicate`, `POST /v1/tasks/{id}/purge`
+- `POST /v1/tasks/{id}/annotations`, `DELETE /v1/tasks/{id}/annotations/{index}`
+- `GET /v1/undo`, `POST /v1/undo` — snapshot-based undo journal for task
+  mutations (add, modify, complete, delete, start, stop, annotate, denotate,
+  duplicate, purge, import and bulk actions)
+- `GET /v1/stats`, `GET /v1/summary`, `GET /v1/history`,
+  `GET /v1/timesheet`, `GET /v1/calendar`, `GET /v1/burndown`
+- `GET /v1/projects`, `GET /v1/tags`, `GET /v1/reports`
+- `GET/PUT/DELETE /v1/contexts`, `GET/PUT /v1/contexts/active`
+
+Recurring tasks spawn their next pending instance when completed (respecting
+`until` and periodic vs chained base dates). Expired `wait` timestamps are
+materialized as pending on reads. Mutating requests accept `Idempotency-Key`;
+successful responses are replayed with `Idempotent-Replayed: true`, and reusing
+a key with a different request returns 422.
+
+Not yet implemented: Taskwarrior hooks, aliases and configurable urgency
+coefficients, `exec`/`calc`, recurrence template/mask parity (monthly periods
+use 30-day approximations), offline sync, and advanced terminal formatting.
+
+## Tests
+
+```sh
+cargo test --workspace
+```

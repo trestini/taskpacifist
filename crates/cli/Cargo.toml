@@ -1,0 +1,22 @@
+[package]
+name = "taskpacifist-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "task"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+iana-time-zone.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+taskpacifist-api = { path = "../api" }
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+taskpacifist-server = { path = "../server" }

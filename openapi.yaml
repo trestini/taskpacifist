@@ -1,0 +1,2353 @@
+openapi: 3.2.0
+info:
+  title: Taskpacifist API
+  summary: Remote API for a Taskwarrior-compatible task manager
+  description: |
+    HTTP API for managing tasks with Taskwarrior semantics (projects, tags,
+    priorities, dependencies, recurrence, waiting, urgency, virtual tags,
+    contexts, reports, undo and config).
+
+    Design notes:
+
+    - The server is authoritative. It owns ids, timestamps, urgency, virtual
+      tags, recurrence materialization, waiting transitions and undo history.
+    - Task identifiers in URLs may be a UUID, an unambiguous UUID prefix, or the
+      server-assigned numeric id. Numeric ids are display handles and may be
+      recycled after purge; UUIDs are the stable identity.
+    - Dates in responses are RFC 3339 UTC. Date inputs accept RFC 3339, the
+      Taskwarrior compact format (YYYYMMDDTHHMMSSZ), or Taskwarrior natural
+      language expressions (for example "tomorrow", "eow", "2w"). Expressions
+      are resolved in the `X-Time-Zone` header (or the user's configured zone).
+    - Query operations use the HTTP QUERY method (RFC 10008) so filters, report
+      names and sort specifications can be sent in a request body without
+      turning a safe operation into POST. `GET /tasks` remains available for
+      simple queries and caches.
+    - Mutations are intent-based (complete, start, annotate, ...) so server-side
+      rules such as recurrence spawning and dependency handling always run.
+      Bulk operations over a filter are atomic by default.
+    - Errors use RFC 9457 `application/problem+json`.
+    - Every task carries a revision and an ETag. Direct edits use `If-Match` to
+      prevent lost updates.
+    - Creating mutations accept `Idempotency-Key` for safe retries.
+    - Analytical commands (stats, summary, calendar, burndown, timesheet,
+      history) and offline sync are not part of API 1.0; they are additive
+      endpoints introduced in later 1.x releases.
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+jsonSchemaDialect: https://spec.openapis.org/oas/3.2/dialect/base
+servers:
+  - url: /v1
+    description: Versioned API root on the Taskpacifist server
+security:
+  - bearerAuth: []
+tags:
+  - name: Info
+    description: Server metadata and authenticated identity
+  - name: Tasks
+    description: Task resources and lifecycle actions
+  - name: Query
+    description: Safe queries using GET or the HTTP QUERY method
+  - name: Actions
+    description: Intent-based operations over a filtered task set
+  - name: Import/Export
+    description: Migration to and from Taskwarrior JSON
+  - name: Metadata
+    description: Projects, tags, UDAs, reports and command metadata
+  - name: Config
+    description: Server-side Taskwarrior-style configuration
+  - name: Contexts
+    description: Named filters applied by default
+  - name: Undo
+    description: Operation history and undo
+paths:
+  /info:
+    get:
+      tags: [Info]
+      operationId: getInfo
+      summary: Server information
+      description: Returns server version, API version, authenticated user, effective time zone and feature capabilities.
+      responses:
+        '200':
+          description: Server information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Info'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /config:
+    get:
+      tags: [Config]
+      operationId: getConfig
+      summary: Get effective configuration
+      description: Returns the effective Taskwarrior-style configuration (defaults merged with user overrides) as string key/value pairs. Query parameter `rc` overrides are applied to the returned view only.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      responses:
+        '200':
+          description: Effective configuration
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Config'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [Config]
+      operationId: patchConfig
+      summary: Update configuration
+      description: Sets or unsets configuration keys persistently for the authenticated user. Use the `rc` query parameter for per-request temporary overrides instead.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPatch'
+      responses:
+        '200':
+          description: Updated configuration
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Config'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /contexts:
+    get:
+      tags: [Contexts]
+      operationId: listContexts
+      summary: List contexts
+      responses:
+        '200':
+          description: Defined contexts and the active context
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContextsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /contexts/active:
+    get:
+      tags: [Contexts]
+      operationId: getActiveContext
+      summary: Get the active context
+      responses:
+        '200':
+          description: Active context
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActiveContext'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Contexts]
+      operationId: setActiveContext
+      summary: Set or clear the active context
+      description: 'Sets the active context for the authenticated user. Sending `{"name": null}` clears it, equivalent to `task context none`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActiveContext'
+      responses:
+        '200':
+          description: Active context after update
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActiveContext'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /contexts/{name}:
+    parameters:
+      - $ref: '#/components/parameters/ContextName'
+    put:
+      tags: [Contexts]
+      operationId: putContext
+      summary: Create or replace a context
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContextDefinition'
+      responses:
+        '200':
+          description: Stored context
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Context'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+    delete:
+      tags: [Contexts]
+      operationId: deleteContext
+      summary: Delete a context
+      responses:
+        '204':
+          description: Context deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /tasks:
+    get:
+      tags: [Tasks, Query]
+      operationId: listTasks
+      summary: List tasks with simple query parameters
+      description: |
+        Query tasks using query-string parameters. Complex or long filters
+        should use `QUERY /tasks` with a JSON body. The response includes a
+        `report` block when a report was requested or an active context applied.
+      parameters:
+        - $ref: '#/components/parameters/FilterParam'
+        - $ref: '#/components/parameters/ReportParam'
+        - $ref: '#/components/parameters/ContextParam'
+        - $ref: '#/components/parameters/SortParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Matching tasks
+          headers:
+            Link:
+              $ref: '#/components/headers/Link'
+            Accept-Query:
+              $ref: '#/components/headers/AcceptQuery'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskQueryResult'
+        '304':
+          description: Not modified
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    query:
+      tags: [Tasks, Query]
+      operationId: queryTasks
+      summary: Query tasks with a request body
+      description: |
+        Safe and idempotent query using the HTTP QUERY method. Accepts a filter
+        (Taskwarrior syntax or structured expression), an optional report, sort,
+        pagination, and context mode. Report filter, sort and columns are
+        applied server-side and echoed in the response.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskQuery'
+      responses:
+        '200':
+          description: Matching tasks
+          headers:
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskQueryResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+    post:
+      tags: [Tasks]
+      operationId: createTask
+      summary: Add a task
+      description: Equivalent to `task add`. The server assigns UUID, id, entry, modified, revision, urgency and virtual tags, and applies defaults (default project, UDA validation, recurrence flags).
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskCreate'
+      responses:
+        '201':
+          description: Task created
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+    options:
+      tags: [Tasks, Query]
+      operationId: optionsTasks
+      summary: Advertise query capabilities
+      description: Advertises allowed methods and media types accepted by the QUERY method.
+      responses:
+        '204':
+          description: Capabilities
+          headers:
+            Allow:
+              schema:
+                type: string
+              description: Allowed methods, including QUERY.
+              example: GET, QUERY, POST, OPTIONS
+            Accept-Query:
+              $ref: '#/components/headers/AcceptQuery'
+
+  /tasks/actions:
+    post:
+      tags: [Actions]
+      operationId: applyTaskAction
+      summary: Apply an intent-based action to a filtered set
+      description: |
+        Applies a Taskwarrior command (complete, delete, start, stop, purge,
+        modify, annotate, denotate, duplicate) to every task matching a filter.
+        With `atomic: true` (default), all matching tasks are updated in one
+        transaction; any failure rolls back and returns 422 with per-item
+        errors. With `atomic: false`, successful items are kept and reported in
+        `errors`.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskActionRequest'
+      responses:
+        '200':
+          description: Action applied
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskActionResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /tasks/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    get:
+      tags: [Tasks]
+      operationId: getTask
+      summary: Get a task
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Task
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '304':
+          description: Not modified
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Tasks]
+      operationId: modifyTask
+      summary: Modify a task
+      description: Equivalent to `task <id> modify`. Uses an explicit modification document so tag, dependency and annotation changes are expressed as intent rather than whole-array replacement. `If-Match` is required.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskModification'
+      responses:
+        '200':
+          description: Updated task
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+    delete:
+      tags: [Tasks]
+      operationId: deleteTask
+      summary: Delete a task
+      description: Equivalent to `task <id> delete`. Marks the task status as deleted, keeping it recoverable through undo. Use `POST /tasks/{id}/purge` for permanent removal.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Task marked deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /tasks/{id}/complete:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: completeTask
+      summary: Complete a task
+      description: Equivalent to `task <id> done`. Sets status to completed and end timestamp. Completing a recurring task may spawn the next instance, returned in `created`.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Task completed and any generated tasks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskMutationResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+
+  /tasks/{id}/start:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: startTask
+      summary: Start a task
+      description: Equivalent to `task <id> start`. Sets the start timestamp.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Task started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+
+  /tasks/{id}/stop:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: stopTask
+      summary: Stop a task
+      description: Equivalent to `task <id> stop`. Clears the start timestamp.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Task stopped
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+
+  /tasks/{id}/duplicate:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: duplicateTask
+      summary: Duplicate a task
+      description: Equivalent to `task <id> duplicate`. Creates a new pending task with the same descriptive attributes and a new UUID.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Duplicated task
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{id}/purge:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: purgeTask
+      summary: Permanently remove a task
+      description: Equivalent to `task <id> purge`. Removes the task and its annotations permanently. Requires `If-Match`.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Task purged
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /tasks/{id}/annotations:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [Tasks, Actions]
+      operationId: annotateTask
+      summary: Add an annotation
+      description: Equivalent to `task <id> annotate <text>`. Appends an annotation with the current time unless `entry` is supplied.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchOptional'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnotationInput'
+      responses:
+        '201':
+          description: Task with the new annotation
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /tasks/{id}/annotations/{index}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: index
+        in: path
+        required: true
+        description: Zero-based index into the task's `annotations` array as returned by the current representation.
+        schema:
+          type: integer
+          minimum: 0
+    delete:
+      tags: [Tasks, Actions]
+      operationId: denotateTask
+      summary: Remove an annotation
+      description: Equivalent to `task <id> denotate <pattern>`, addressing the annotation by index. Requires `If-Match` to avoid removing the wrong annotation after concurrent edits.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IfMatchRequired'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Task without the annotation
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /count:
+    query:
+      tags: [Query]
+      operationId: countTasks
+      summary: Count matching tasks
+      description: Equivalent to `task <filter> count`. Ignores pagination fields.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskQuery'
+      responses:
+        '200':
+          description: Match count
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CountResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /import:
+    post:
+      tags: [Import/Export]
+      operationId: importTasks
+      summary: Import Taskwarrior JSON tasks
+      description: |
+        Imports one or more tasks in Taskwarrior export format. Tasks are merged
+        by UUID when one already exists, matching `task import`. JSON bodies may
+        be a single object or an array; NDJSON uses one object per line.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/TaskImport'
+                - type: array
+                  items:
+                    $ref: '#/components/schemas/TaskImport'
+          application/x-ndjson:
+            itemSchema:
+              $ref: '#/components/schemas/TaskImport'
+      responses:
+        '200':
+          description: Import result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /export:
+    query:
+      tags: [Import/Export, Query]
+      operationId: exportTasks
+      summary: Export tasks in Taskwarrior JSON format
+      description: |
+        Safe query returning tasks in the Taskwarrior JSON export shape (compact
+        UTC timestamps, tags array, annotations array, depends as a
+        comma-separated string). Request an array with
+        `Accept: application/json` or newline-delimited objects with
+        `Accept: application/x-ndjson`.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportQuery'
+      responses:
+        '200':
+          description: Exported tasks
+          content:
+            application/x-ndjson:
+              itemSchema:
+                $ref: '#/components/schemas/TaskExport'
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TaskExport'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /undo:
+    get:
+      tags: [Undo]
+      operationId: getUndoStack
+      summary: Inspect undoable operations
+      responses:
+        '200':
+          description: Undo stack
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UndoStack'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Undo]
+      operationId: undo
+      summary: Undo the most recent operation
+      description: Equivalent to `task undo`. Reverts the latest undoable operation for the authenticated user, or a specific operation when `operationId` is given.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UndoRequest'
+      responses:
+        '200':
+          description: Operation reverted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UndoResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /stats:
+    get:
+      tags: [Analytics]
+      operationId: getStats
+      summary: Aggregate task statistics
+      responses:
+        '200':
+          description: Statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stats'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /summary:
+    get:
+      tags: [Analytics]
+      operationId: getSummary
+      summary: Task counts grouped by project, priority and tag
+      responses:
+        '200':
+          description: Summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Summary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /history:
+    get:
+      tags: [Analytics]
+      operationId: getHistory
+      summary: Monthly created and completed task counts
+      responses:
+        '200':
+          description: History
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/History'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /timesheet:
+    get:
+      tags: [Analytics]
+      operationId: getTimesheet
+      summary: Completed tasks grouped by local day
+      responses:
+        '200':
+          description: Timesheet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Timesheet'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /calendar:
+    get:
+      tags: [Analytics]
+      operationId: getCalendar
+      summary: Task counts per day for a month
+      parameters:
+        - name: month
+          in: query
+          required: false
+          description: Month formatted YYYY-MM; defaults to the current local month.
+          schema:
+            type: string
+            pattern: '^[0-9]{4}-[0-9]{2}$'
+      responses:
+        '200':
+          description: Calendar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Calendar'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /burndown:
+    get:
+      tags: [Analytics]
+      operationId: getBurndown
+      summary: Thirty-day pending and completed trend
+      responses:
+        '200':
+          description: Burndown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Burndown'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /projects:
+    get:
+      tags: [Metadata]
+      operationId: listProjects
+      summary: List projects
+      description: Equivalent to `task projects`, returning project names and task counts.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      responses:
+        '200':
+          description: Projects
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tags:
+    get:
+      tags: [Metadata]
+      operationId: listTags
+      summary: List tags
+      description: Equivalent to `task tags`, returning tag names and counts.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      responses:
+        '200':
+          description: Tags
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /udas:
+    get:
+      tags: [Metadata]
+      operationId: listUdas
+      summary: List User Defined Attributes
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      responses:
+        '200':
+          description: UDA definitions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UdasResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /reports:
+    get:
+      tags: [Metadata]
+      operationId: listReports
+      summary: List report definitions
+      description: Returns configured report filters, sort order and columns so clients can render reports consistently.
+      parameters:
+        - $ref: '#/components/parameters/RcOverride'
+      responses:
+        '200':
+          description: Reports
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /commands:
+    get:
+      tags: [Metadata]
+      operationId: listCommands
+      summary: List supported commands and aliases
+      description: Metadata used for help texts, aliases and capability discovery in CLI and UI clients.
+      responses:
+        '200':
+          description: Commands
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque-token-or-JWT
+      description: |
+        Bearer credential issued by the deployment (opaque API token or JWT
+        from an identity provider). Tokens are scoped to a single Taskwarrior
+        profile/user; all tasks, config, contexts and undo history are isolated
+        per principal. TLS is expected in production, terminated by the server
+        or a reverse proxy.
+  parameters:
+    TaskId:
+      name: id
+      in: path
+      required: true
+      description: UUID, unambiguous UUID prefix (at least 4 characters), or server-assigned numeric id.
+      schema:
+        type: string
+      examples:
+        uuid:
+          value: 8a3a6a2c-3f4e-4a7c-9b1a-2f6d1b1a9c10
+        shortUuid:
+          value: 8a3a6a
+        numeric:
+          value: '42'
+    ContextName:
+      name: name
+      in: path
+      required: true
+      description: Context name.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_.-]+$'
+    FilterParam:
+      name: filter
+      in: query
+      required: false
+      description: Taskwarrior filter expression, for example `status:pending +work (due.before:eow or +urgent)`. Combine with `report` to AND the report filter.
+      schema:
+        type: string
+    ReportParam:
+      name: report
+      in: query
+      required: false
+      description: Report name from configuration (for example `list`, `next`, `ready`, `waiting`). Applies the report's filter, sort and column metadata.
+      schema:
+        type: string
+    ContextParam:
+      name: context
+      in: query
+      required: false
+      description: Context mode. `auto` uses the active context, `none` disables context filtering, otherwise a context name.
+      schema:
+        type: string
+        default: auto
+      examples:
+        auto:
+          value: auto
+        none:
+          value: none
+    SortParam:
+      name: sort
+      in: query
+      required: false
+      description: Taskwarrior sort specification, comma-separated with `+` (ascending) or `-` (descending) suffixes, for example `urgency-,due+,project+`.
+      schema:
+        type: string
+    LimitParam:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of tasks to return. `0` means no limit. Servers may cap large limits.
+      schema:
+        type: integer
+        minimum: 0
+        default: 100
+    CursorParam:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from a previous response's `nextCursor`.
+      schema:
+        type: string
+    RcOverride:
+      name: rc
+      in: query
+      required: false
+      description: Temporary Taskwarrior-style config override in `key=value` form. Repeat the parameter for multiple overrides. Applied to this request only and never persisted.
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+      examples:
+        columns:
+          value: ['report.next.columns=id,project,description', 'defaultwidth=120']
+    IfMatchRequired:
+      name: If-Match
+      in: header
+      required: true
+      description: ETag of the task representation the client is modifying.
+      schema:
+        type: string
+      examples:
+        etag:
+          value: '"8a3a6a2c-3f4e-4a7c-9b1a-2f6d1b1a9c10-7"'
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: Optional ETag guard. When provided and stale, the request fails with 412.
+      schema:
+        type: string
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: Returns 304 when the current ETag matches.
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 'Client-chosen unique key. Retrying a request with the same key and body within the server''s retention window replays the original response with `Idempotent-Replayed: true`. Reusing a key with a different body fails with 422.'
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+    TimeZoneHeader:
+      name: X-Time-Zone
+      in: header
+      required: false
+      description: IANA time zone used to resolve natural-language date expressions and compute day-boundary virtual tags. Defaults to the user's configured time zone.
+      schema:
+        type: string
+      examples:
+        nyc:
+          value: America/New_York
+  headers:
+    ETag:
+      description: Entity tag of the representation, derived from task UUID and revision.
+      schema:
+        type: string
+      examples:
+        task:
+          value: '"8a3a6a2c-3f4e-4a7c-9b1a-2f6d1b1a9c10-7"'
+    Location:
+      description: URL of the created resource.
+      schema:
+        type: string
+        format: uri-reference
+    Link:
+      description: Pagination links using RFC 8288 syntax, for example `next` and `prev` relations.
+      schema:
+        type: string
+    AcceptQuery:
+      description: Media types accepted by the QUERY method on this resource.
+      schema:
+        type: string
+      example: application/json
+    IdempotentReplayed:
+      description: Present and `true` when the response was replayed from an Idempotency-Key.
+      schema:
+        type: boolean
+  responses:
+    BadRequest:
+      description: Malformed request syntax or parameters
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Authenticated principal lacks permission
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Operation conflicts with current state or is not applicable
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionFailed:
+      description: If-Match does not match the current revision
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionRequired:
+      description: If-Match header is required for this mutation
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationProblem:
+      description: Validation failed; problem details include a code and itemized errors when applicable
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Info:
+      type: object
+      required: [serverVersion, apiVersion, taskwarriorCompatibility, user, timeZone, capabilities]
+      properties:
+        serverVersion:
+          type: string
+          examples: ['0.1.0']
+        apiVersion:
+          type: string
+          examples: ['1.0']
+        taskwarriorCompatibility:
+          type: string
+          description: Taskwarrior behavior baseline this server aims to match.
+          examples: ['3.x']
+        user:
+          type: object
+          required: [id]
+          properties:
+            id:
+              type: string
+            name:
+              type: string
+        timeZone:
+          type: string
+          examples: ['America/Sao_Paulo']
+        capabilities:
+          type: object
+          properties:
+            queryMethods:
+              type: array
+              items:
+                type: string
+              examples: [['GET', 'QUERY']]
+            filterExpressions:
+              type: boolean
+            recurrence:
+              type: boolean
+            undo:
+              type: boolean
+            importExport:
+              type: boolean
+            contexts:
+              type: boolean
+            sync:
+              type: boolean
+              description: Offline operation sync; false in API 1.0.
+            analytics:
+              type: boolean
+              description: Summary, stats, calendar, burndown and timesheet endpoints are available.
+        limits:
+          type: object
+          properties:
+            maxLimit:
+              type: integer
+            maxImportTasks:
+              type: integer
+            idempotencyTtlSeconds:
+              type: integer
+
+    TaskStatus:
+      type: string
+      enum: [pending, completed, deleted, waiting, recurring]
+
+    DateInput:
+      type: string
+      description: RFC 3339 timestamp, Taskwarrior compact UTC timestamp (`YYYYMMDDTHHMMSSZ`), or a Taskwarrior date expression resolved in the request time zone.
+      examples: ['2026-12-18T15:00:00Z', 'tomorrow', 'eow', '2w']
+
+    Annotation:
+      type: object
+      required: [entry, description]
+      properties:
+        entry:
+          type: string
+          format: date-time
+        description:
+          type: string
+    AnnotationInput:
+      type: object
+      required: [description]
+      properties:
+        entry:
+          $ref: '#/components/schemas/DateInput'
+        description:
+          type: string
+          minLength: 1
+
+    Task:
+      type: object
+      description: Canonical server representation of a task, including computed fields.
+      required: [uuid, id, description, status, entry, modified, revision]
+      properties:
+        uuid:
+          type: string
+          format: uuid
+        id:
+          type: integer
+          minimum: 0
+          description: Server-assigned display id. Not an identity; use UUID for durable references.
+        description:
+          type: string
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        project:
+          type: string
+        priority:
+          type: string
+          enum: [H, M, L]
+        due:
+          type: string
+          format: date-time
+        scheduled:
+          type: string
+          format: date-time
+        wait:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        entry:
+          type: string
+          format: date-time
+        modified:
+          type: string
+          format: date-time
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        recur:
+          type: string
+          description: Recurrence period, for example `daily`, `2w`, `monthly`.
+          examples: ['weekly']
+        rtype:
+          type: string
+          enum: [periodic, chained]
+        mask:
+          type: string
+          description: Recurrence completion mask for recurring parent tasks.
+        parent:
+          type: string
+          format: uuid
+        tags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        annotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Annotation'
+        depends:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+        udas:
+          type: object
+          description: User Defined Attribute values keyed by attribute name.
+          additionalProperties:
+            oneOf:
+              - type: string
+              - type: number
+              - type: boolean
+        urgency:
+          type: number
+          readOnly: true
+        virtualTags:
+          type: array
+          readOnly: true
+          description: Computed virtual tags, for example `PENDING`, `READY`, `OVERDUE`, `DUETODAY`, `BLOCKED`, `BLOCKING`, `ACTIVE`.
+          items:
+            type: string
+        isBlocked:
+          type: boolean
+          readOnly: true
+        isBlocking:
+          type: boolean
+          readOnly: true
+        isReady:
+          type: boolean
+          readOnly: true
+        revision:
+          type: integer
+          minimum: 1
+          readOnly: true
+          description: Monotonic per-task revision incremented on every mutation; drives the ETag.
+
+    TaskCreate:
+      type: object
+      required: [description]
+      additionalProperties: false
+      properties:
+        description:
+          type: string
+          minLength: 1
+        project:
+          type: string
+        priority:
+          type: string
+          enum: [H, M, L]
+        due:
+          $ref: '#/components/schemas/DateInput'
+        scheduled:
+          $ref: '#/components/schemas/DateInput'
+        wait:
+          $ref: '#/components/schemas/DateInput'
+        until:
+          $ref: '#/components/schemas/DateInput'
+        recur:
+          type: string
+        rtype:
+          type: string
+          enum: [periodic, chained]
+        tags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        annotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnnotationInput'
+        depends:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            description: Task UUID or identifier.
+        udas:
+          type: object
+          additionalProperties:
+            oneOf:
+              - type: string
+              - type: number
+              - type: boolean
+
+    TaskModification:
+      type: object
+      description: Intent-based modification document. All fields are optional, but at least one must be present.
+      additionalProperties: false
+      properties:
+        set:
+          type: object
+          additionalProperties: false
+          properties:
+            description:
+              type: [string, 'null']
+            project:
+              type: [string, 'null']
+            priority:
+              type: [string, 'null']
+              enum: [H, M, L, null]
+            due:
+              oneOf:
+                - $ref: '#/components/schemas/DateInput'
+                - type: 'null'
+            scheduled:
+              oneOf:
+                - $ref: '#/components/schemas/DateInput'
+                - type: 'null'
+            wait:
+              oneOf:
+                - $ref: '#/components/schemas/DateInput'
+                - type: 'null'
+            until:
+              oneOf:
+                - $ref: '#/components/schemas/DateInput'
+                - type: 'null'
+            recur:
+              type: [string, 'null']
+            rtype:
+              type: [string, 'null']
+              enum: [periodic, chained, null]
+            udas:
+              type: object
+              additionalProperties:
+                oneOf:
+                  - type: string
+                  - type: number
+                  - type: boolean
+                  - type: 'null'
+        unset:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [project, priority, due, scheduled, wait, until, recur, rtype, start]
+        addTags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        removeTags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        addDepends:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        removeDepends:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        addAnnotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnnotationInput'
+        removeAnnotations:
+          type: array
+          description: Exact annotations (entry and description) to remove.
+          items:
+            $ref: '#/components/schemas/Annotation'
+
+    Filter:
+      description: Taskwarrior filter string or structured expression. Both forms have identical semantics and are evaluated server-side, including virtual tags and attribute modifiers.
+      oneOf:
+        - type: string
+        - $ref: '#/components/schemas/FilterExpression'
+    FilterExpression:
+      oneOf:
+        - $ref: '#/components/schemas/LogicFilter'
+        - $ref: '#/components/schemas/TagFilter'
+        - $ref: '#/components/schemas/AttributeFilter'
+    LogicFilter:
+      type: object
+      required: [type, op, terms]
+      additionalProperties: false
+      properties:
+        type:
+          const: logic
+        op:
+          type: string
+          enum: [and, or]
+        terms:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/FilterExpression'
+    TagFilter:
+      type: object
+      required: [type, name]
+      additionalProperties: false
+      properties:
+        type:
+          const: tag
+        name:
+          type: string
+          description: Regular tag or virtual tag name.
+        negate:
+          type: boolean
+          default: false
+    AttributeFilter:
+      type: object
+      required: [type, name, operator]
+      additionalProperties: false
+      properties:
+        type:
+          const: attribute
+        name:
+          type: string
+          description: Built-in attribute or UDA name.
+        operator:
+          type: string
+          enum:
+            - is
+            - isNot
+            - contains
+            - doesNotContain
+            - startsWith
+            - endsWith
+            - word
+            - notWord
+            - before
+            - after
+            - by
+            - none
+            - any
+            - regex
+            - notRegex
+        value:
+          description: Comparison value. Omitted for `none`, `any`.
+          oneOf:
+            - type: string
+            - type: number
+            - type: boolean
+        negate:
+          type: boolean
+          default: false
+
+    TaskQuery:
+      type: object
+      additionalProperties: false
+      properties:
+        filter:
+          $ref: '#/components/schemas/Filter'
+        report:
+          type: string
+          description: Report name whose filter, sort and columns are applied.
+        context:
+          type: string
+          default: auto
+          description: '`auto` uses the active context; `none` disables contexts; any other value names a context.'
+        sort:
+          type: string
+          description: Taskwarrior sort specification with `+`/`-` suffixes.
+          examples: ['urgency-,due+,project+']
+        limit:
+          type: integer
+          minimum: 0
+          maximum: 1000
+          default: 100
+          description: Maximum tasks to return. `0` means no limit up to server maximum.
+        cursor:
+          type: string
+          description: Opaque pagination cursor from a previous response.
+    ExportQuery:
+      type: object
+      additionalProperties: false
+      properties:
+        filter:
+          $ref: '#/components/schemas/Filter'
+        report:
+          type: string
+        context:
+          type: string
+          default: auto
+        sort:
+          type: string
+        limit:
+          type: integer
+          minimum: 0
+          description: Maximum tasks to export; omitted means all matches.
+    ReportColumn:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        label:
+          type: string
+        format:
+          type: string
+        width:
+          type: integer
+    ReportInfo:
+      type: object
+      required: [name, columns]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        columns:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportColumn'
+        sort:
+          type: string
+        filter:
+          $ref: '#/components/schemas/Filter'
+    TaskQueryResult:
+      type: object
+      required: [tasks, total]
+      properties:
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        total:
+          type: integer
+          minimum: 0
+          description: Total number of matching tasks before pagination.
+        nextCursor:
+          type: [string, 'null']
+        report:
+          $ref: '#/components/schemas/ReportInfo'
+    CountResult:
+      type: object
+      required: [count]
+      properties:
+        count:
+          type: integer
+          minimum: 0
+
+    TaskMutationResult:
+      type: object
+      required: [task]
+      properties:
+        task:
+          $ref: '#/components/schemas/Task'
+        created:
+          type: array
+          description: Tasks created as a side effect, such as the next recurring instance.
+          items:
+            $ref: '#/components/schemas/Task'
+
+    TaskActionRequest:
+      type: object
+      required: [filter, action]
+      additionalProperties: false
+      properties:
+        filter:
+          $ref: '#/components/schemas/Filter'
+        action:
+          type: string
+          enum: [complete, delete, start, stop, purge, modify, annotate, denotate, duplicate]
+        modification:
+          $ref: '#/components/schemas/TaskModification'
+          description: Required when `action` is `modify`.
+        annotation:
+          $ref: '#/components/schemas/AnnotationInput'
+          description: Required when `action` is `annotate`.
+        annotationPattern:
+          type: string
+          description: Substring or pattern selecting annotations to remove when `action` is `denotate`.
+        atomic:
+          type: boolean
+          default: true
+          description: When true, all matching tasks succeed or none change.
+        context:
+          type: string
+          default: auto
+          description: Context mode used when evaluating the filter.
+    TaskActionResult:
+      type: object
+      required: [matched, applied, tasks]
+      properties:
+        matched:
+          type: integer
+          minimum: 0
+        applied:
+          type: integer
+          minimum: 0
+        tasks:
+          type: array
+          description: Tasks after the action. Purged tasks are omitted.
+          items:
+            $ref: '#/components/schemas/Task'
+        created:
+          type: array
+          description: Tasks created as a side effect (recurrence, duplicate).
+          items:
+            $ref: '#/components/schemas/Task'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActionError'
+    ActionError:
+      type: object
+      required: [code, detail]
+      properties:
+        identifier:
+          type: string
+          description: UUID, id, or filter term identifying the task that failed.
+        code:
+          type: string
+        detail:
+          type: string
+
+    TaskImport:
+      type: object
+      description: Taskwarrior-compatible import object. Unknown top-level keys are treated as UDA values, matching Taskwarrior export. Dates may be compact Taskwarrior UTC timestamps, RFC 3339, or expressions.
+      required: [description]
+      properties:
+        uuid:
+          type: string
+          format: uuid
+        id:
+          type: integer
+        description:
+          type: string
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        project:
+          type: string
+        priority:
+          type: string
+          enum: [H, M, L]
+        due:
+          $ref: '#/components/schemas/DateInput'
+        scheduled:
+          $ref: '#/components/schemas/DateInput'
+        wait:
+          $ref: '#/components/schemas/DateInput'
+        until:
+          $ref: '#/components/schemas/DateInput'
+        entry:
+          $ref: '#/components/schemas/DateInput'
+        modified:
+          $ref: '#/components/schemas/DateInput'
+        start:
+          $ref: '#/components/schemas/DateInput'
+        end:
+          $ref: '#/components/schemas/DateInput'
+        recur:
+          type: string
+        rtype:
+          type: string
+          enum: [periodic, chained]
+        mask:
+          type: string
+        parent:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        annotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnnotationInput'
+        depends:
+          description: Task UUIDs, either as an array or Taskwarrior's comma-separated string form.
+          oneOf:
+            - type: array
+              items:
+                type: string
+            - type: string
+        urgency:
+          type: number
+        udas:
+          type: object
+          additionalProperties:
+            oneOf:
+              - type: string
+              - type: number
+              - type: boolean
+      additionalProperties: true
+    TaskExport:
+      type: object
+      description: Taskwarrior JSON export object. Timestamps use compact UTC form (`YYYYMMDDTHHMMSSZ`). UDA values appear as top-level keys; numeric UDAs are JSON numbers.
+      required: [uuid, id, description, status, entry]
+      properties:
+        uuid:
+          type: string
+          format: uuid
+        id:
+          type: integer
+        description:
+          type: string
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        project:
+          type: string
+        priority:
+          type: string
+          enum: [H, M, L]
+        due:
+          type: string
+          examples: ['20261218T150000Z']
+        scheduled:
+          type: string
+        wait:
+          type: string
+        until:
+          type: string
+        entry:
+          type: string
+        modified:
+          type: string
+        start:
+          type: string
+        end:
+          type: string
+        recur:
+          type: string
+        rtype:
+          type: string
+        mask:
+          type: string
+        parent:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        annotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Annotation'
+        depends:
+          type: string
+          description: Comma-separated dependency UUIDs.
+        urgency:
+          type: number
+      additionalProperties: true
+    ImportResult:
+      type: object
+      required: [imported, merged]
+      properties:
+        imported:
+          type: integer
+          description: Tasks created.
+        merged:
+          type: integer
+          description: Existing tasks merged by UUID.
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActionError'
+
+    Config:
+      type: object
+      required: [revision, values]
+      properties:
+        revision:
+          type: integer
+        values:
+          type: object
+          additionalProperties:
+            type: string
+        updatedAt:
+          type: string
+          format: date-time
+    ConfigPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        set:
+          type: object
+          additionalProperties:
+            type: string
+        unset:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+    ContextDefinition:
+      type: object
+      required: [filter]
+      additionalProperties: false
+      properties:
+        description:
+          type: string
+        filter:
+          $ref: '#/components/schemas/Filter'
+    Context:
+      type: object
+      required: [name, filter]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        filter:
+          $ref: '#/components/schemas/Filter'
+        active:
+          type: boolean
+    ContextsResponse:
+      type: object
+      required: [contexts]
+      properties:
+        contexts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Context'
+        active:
+          type: [string, 'null']
+    ActiveContext:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: [string, 'null']
+
+    ProjectSummary:
+      type: object
+      required: [name, pendingCount]
+      properties:
+        name:
+          type: string
+        pendingCount:
+          type: integer
+        totalCount:
+          type: integer
+    ProjectsResponse:
+      type: object
+      required: [projects]
+      properties:
+        projects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectSummary'
+    TagSummary:
+      type: object
+      required: [name, pendingCount]
+      properties:
+        name:
+          type: string
+        pendingCount:
+          type: integer
+    TagsResponse:
+      type: object
+      required: [tags]
+      properties:
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/TagSummary'
+    UdaDefinition:
+      type: object
+      required: [name, type]
+      properties:
+        name:
+          type: string
+        label:
+          type: string
+        type:
+          type: string
+          enum: [string, numeric, date, duration]
+        defaultValue:
+          oneOf:
+            - type: string
+            - type: number
+        allowedValues:
+          type: array
+          items:
+            type: string
+        required:
+          type: boolean
+    UdasResponse:
+      type: object
+      required: [udas]
+      properties:
+        udas:
+          type: array
+          items:
+            $ref: '#/components/schemas/UdaDefinition'
+    ReportsResponse:
+      type: object
+      required: [reports]
+      properties:
+        reports:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportInfo'
+    CommandInfo:
+      type: object
+      required: [name, usage, description]
+      properties:
+        name:
+          type: string
+        aliases:
+          type: array
+          items:
+            type: string
+        usage:
+          type: string
+        description:
+          type: string
+        category:
+          type: string
+        acceptsFilter:
+          type: boolean
+        modifiesData:
+          type: boolean
+        readOnly:
+          type: boolean
+        endpoint:
+          type: string
+          description: Suggested API operation for this command.
+    CommandsResponse:
+      type: object
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          items:
+            $ref: '#/components/schemas/CommandInfo'
+
+    Stats:
+      type: object
+      required: [total, pending, waiting, completed, deleted, recurring, overdue, dueToday, completedToday, completedWeek]
+      properties:
+        total:
+          type: integer
+        pending:
+          type: integer
+        waiting:
+          type: integer
+        completed:
+          type: integer
+        deleted:
+          type: integer
+        recurring:
+          type: integer
+        overdue:
+          type: integer
+        dueToday:
+          type: integer
+        completedToday:
+          type: integer
+        completedWeek:
+          type: integer
+        oldestPending:
+          type: string
+          format: date-time
+        newestPending:
+          type: string
+          format: date-time
+    SummaryBucket:
+      type: object
+      required: [name, count]
+      properties:
+        name:
+          type: string
+        count:
+          type: integer
+    Summary:
+      type: object
+      required: [total, pending, completed]
+      properties:
+        total:
+          type: integer
+        pending:
+          type: integer
+        completed:
+          type: integer
+        projects:
+          type: array
+          items:
+            $ref: '#/components/schemas/SummaryBucket'
+        priorities:
+          type: array
+          items:
+            $ref: '#/components/schemas/SummaryBucket'
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/SummaryBucket'
+    HistoryMonth:
+      type: object
+      required: [month, completed, created]
+      properties:
+        month:
+          type: string
+          examples: ['2026-12']
+        completed:
+          type: integer
+        created:
+          type: integer
+    History:
+      type: object
+      required: [months]
+      properties:
+        months:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryMonth'
+    TimesheetEntry:
+      type: object
+      required: [id, uuid, description, completedAt]
+      properties:
+        id:
+          type: integer
+        uuid:
+          type: string
+          format: uuid
+        description:
+          type: string
+        project:
+          type: string
+        completedAt:
+          type: string
+          format: date-time
+    TimesheetDay:
+      type: object
+      required: [date, entries]
+      properties:
+        date:
+          type: string
+          format: date
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimesheetEntry'
+    Timesheet:
+      type: object
+      required: [days]
+      properties:
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimesheetDay'
+    CalendarDay:
+      type: object
+      required: [date, due, pending]
+      properties:
+        date:
+          type: string
+          format: date
+        due:
+          type: integer
+        pending:
+          type: integer
+    Calendar:
+      type: object
+      required: [month, days]
+      properties:
+        month:
+          type: string
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/CalendarDay'
+    BurndownPoint:
+      type: object
+      required: [date, pending, completed]
+      properties:
+        date:
+          type: string
+          format: date
+        pending:
+          type: integer
+        completed:
+          type: integer
+    Burndown:
+      type: object
+      required: [points]
+      properties:
+        points:
+          type: array
+          items:
+            $ref: '#/components/schemas/BurndownPoint'
+    Operation:
+      type: object
+      required: [id, command, timestamp]
+      properties:
+        id:
+          type: string
+        command:
+          type: string
+          examples: ['complete']
+        timestamp:
+          type: string
+          format: date-time
+        summary:
+          type: string
+        affectedCount:
+          type: integer
+    UndoStack:
+      type: object
+      required: [operations, canUndo]
+      properties:
+        operations:
+          type: array
+          description: Most recent undoable operation first.
+          items:
+            $ref: '#/components/schemas/Operation'
+        canUndo:
+          type: boolean
+    UndoRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        operationId:
+          type: string
+          description: Operation to revert; defaults to the most recent one.
+    UndoResult:
+      type: object
+      required: [reverted]
+      properties:
+        reverted:
+          $ref: '#/components/schemas/Operation'
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        created:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+          default: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+          description: Stable machine-readable error code, for example `task_not_found`, `stale_revision`, `validation_failed`.
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+    FieldError:
+      type: object
+      required: [code, detail]
+      properties:
+        pointer:
+          type: string
+          description: JSON Pointer into the request body, when applicable.
+        parameter:
+          type: string
+          description: Query or header parameter name, when applicable.
+        code:
+          type: string
+        detail:
+          type: string

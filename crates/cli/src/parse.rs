@@ -1,0 +1,350 @@
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Add,
+    List,
+    Next,
+    Ready,
+    Waiting,
+    Modify,
+    Done,
+    Delete,
+    Start,
+    Stop,
+    Annotate,
+    Denotate,
+    Duplicate,
+    Purge,
+    Undo,
+    Stats,
+    Summary,
+    History,
+    Calendar,
+    Timesheet,
+    Burndown,
+    Edit,
+    Sync,
+    Export,
+    Count,
+    Projects,
+    Tags,
+    Config,
+    Context,
+    Import,
+    Version,
+    Info,
+    Help,
+}
+
+impl Command {
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token.to_ascii_lowercase().as_str() {
+            "add" => Some(Command::Add),
+            "list" | "ls" => Some(Command::List),
+            "next" => Some(Command::Next),
+            "ready" => Some(Command::Ready),
+            "waiting" => Some(Command::Waiting),
+            "modify" | "update" => Some(Command::Modify),
+            "done" | "complete" | "finish" => Some(Command::Done),
+            "delete" | "rm" => Some(Command::Delete),
+            "start" => Some(Command::Start),
+            "stop" => Some(Command::Stop),
+            "annotate" => Some(Command::Annotate),
+            "denotate" => Some(Command::Denotate),
+            "duplicate" | "dup" => Some(Command::Duplicate),
+            "purge" => Some(Command::Purge),
+            "undo" => Some(Command::Undo),
+            "stats" => Some(Command::Stats),
+            "summary" => Some(Command::Summary),
+            "history" => Some(Command::History),
+            "calendar" | "cal" => Some(Command::Calendar),
+            "timesheet" | "ts" => Some(Command::Timesheet),
+            "burndown" => Some(Command::Burndown),
+            "edit" => Some(Command::Edit),
+            "sync" => Some(Command::Sync),
+            "export" => Some(Command::Export),
+            "count" => Some(Command::Count),
+            "projects" => Some(Command::Projects),
+            "tags" => Some(Command::Tags),
+            "config" => Some(Command::Config),
+            "context" => Some(Command::Context),
+            "import" => Some(Command::Import),
+            "version" | "--version" => Some(Command::Version),
+            "info" => Some(Command::Info),
+            "help" | "--help" | "-h" => Some(Command::Help),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedArgs {
+    pub command: Command,
+    pub filter_tokens: Vec<String>,
+    pub command_args: Vec<String>,
+    pub rc_overrides: Vec<(String, String)>,
+}
+
+fn extract_rc_overrides(args: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut rest = Vec::new();
+    let mut overrides = Vec::new();
+    for arg in args {
+        if let Some(remainder) = arg.strip_prefix("rc.") {
+            if let Some((key, value)) = remainder
+                .split_once('=')
+                .or_else(|| remainder.split_once(':'))
+            {
+                if !key.trim().is_empty() {
+                    overrides.push((key.trim().to_string(), value.to_string()));
+                    continue;
+                }
+            }
+        }
+        rest.push(arg);
+    }
+    (rest, overrides)
+}
+
+pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
+    let (tokens, rc_overrides) = extract_rc_overrides(args);
+    if tokens.is_empty() {
+        return Ok(ParsedArgs {
+            command: Command::Next,
+            filter_tokens: Vec::new(),
+            command_args: Vec::new(),
+            rc_overrides,
+        });
+    }
+
+    let command_pos = tokens
+        .iter()
+        .position(|token| Command::from_token(token).is_some());
+
+    let Some(pos) = command_pos else {
+        return Ok(ParsedArgs {
+            command: Command::Next,
+            filter_tokens: tokens,
+            command_args: Vec::new(),
+            rc_overrides,
+        });
+    };
+
+    let command = Command::from_token(&tokens[pos]).expect("command token");
+    let before = tokens[..pos].to_vec();
+    let after = tokens[pos + 1..].to_vec();
+
+    match command {
+        Command::List
+        | Command::Next
+        | Command::Ready
+        | Command::Waiting
+        | Command::Export
+        | Command::Count => {
+            let mut filter_tokens = before;
+            filter_tokens.extend(after);
+            Ok(ParsedArgs {
+                command,
+                filter_tokens,
+                command_args: Vec::new(),
+                rc_overrides,
+            })
+        }
+        Command::Add => {
+            if !before.is_empty() {
+                return Err("unexpected filter before 'add'".into());
+            }
+            Ok(ParsedArgs {
+                command,
+                filter_tokens: Vec::new(),
+                command_args: after,
+                rc_overrides,
+            })
+        }
+        Command::Modify
+        | Command::Done
+        | Command::Delete
+        | Command::Start
+        | Command::Stop
+        | Command::Annotate
+        | Command::Denotate
+        | Command::Duplicate
+        | Command::Purge
+        | Command::Edit => Ok(ParsedArgs {
+            command,
+            filter_tokens: before,
+            command_args: after,
+            rc_overrides,
+        }),
+        Command::Config | Command::Context | Command::Import => Ok(ParsedArgs {
+            command,
+            filter_tokens: before,
+            command_args: after,
+            rc_overrides,
+        }),
+        Command::Undo
+        | Command::Stats
+        | Command::Summary
+        | Command::History
+        | Command::Calendar
+        | Command::Timesheet
+        | Command::Burndown
+        | Command::Sync
+        | Command::Projects
+        | Command::Tags
+        | Command::Version
+        | Command::Info
+        | Command::Help => Ok(ParsedArgs {
+            command,
+            filter_tokens: before,
+            command_args: after,
+            rc_overrides,
+        }),
+    }
+}
+
+fn looks_like_uuid(token: &str) -> bool {
+    token.len() >= 8
+        && token.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && token.chars().any(|c| c.is_ascii_digit())
+}
+
+pub fn translate_filter_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
+                format!("id:{token}")
+            } else if looks_like_uuid(token) {
+                format!("uuid:{token}")
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TaskSpec {
+    pub description_words: Vec<String>,
+    pub attributes: BTreeMap<String, String>,
+    pub udas: BTreeMap<String, Value>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+const KNOWN_ATTRIBUTES: &[&str] = &[
+    "description",
+    "project",
+    "priority",
+    "due",
+    "scheduled",
+    "wait",
+    "until",
+    "recur",
+    "rtype",
+];
+
+pub fn parse_task_spec(tokens: &[String]) -> TaskSpec {
+    let mut spec = TaskSpec::default();
+    for token in tokens {
+        if let Some(rest) = token.strip_prefix('+') {
+            if !rest.is_empty() {
+                spec.add_tags.push(rest.to_string());
+                continue;
+            }
+        }
+        if let Some(rest) = token.strip_prefix('-') {
+            if !rest.is_empty() && !rest.chars().all(|c| c.is_ascii_digit()) {
+                spec.remove_tags.push(rest.to_string());
+                continue;
+            }
+        }
+        if let Some((key, value)) = token.split_once(':') {
+            if key.is_empty() {
+                spec.description_words.push(token.clone());
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            if KNOWN_ATTRIBUTES.contains(&lower.as_str()) {
+                spec.attributes.insert(lower, value.to_string());
+            } else {
+                spec.udas
+                    .insert(key.to_string(), Value::String(value.to_string()));
+            }
+            continue;
+        }
+        spec.description_words.push(token.clone());
+    }
+    spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_report_with_filter_before_and_after() {
+        let parsed = parse_args(args(&["project:Home", "list", "+next"])).unwrap();
+        assert_eq!(parsed.command, Command::List);
+        assert_eq!(parsed.filter_tokens, vec!["project:Home", "+next"]);
+    }
+
+    #[test]
+    fn parses_rc_overrides_anywhere() {
+        let parsed = parse_args(args(&[
+            "rc.confirmation=off",
+            "1",
+            "done",
+            "rc.verbose=nothing",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.command, Command::Done);
+        assert_eq!(parsed.filter_tokens, vec!["1"]);
+        assert_eq!(
+            parsed.rc_overrides,
+            vec![
+                ("confirmation".to_string(), "off".to_string()),
+                ("verbose".to_string(), "nothing".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn defaults_to_next() {
+        let parsed = parse_args(args(&["+work"])).unwrap();
+        assert_eq!(parsed.command, Command::Next);
+        assert_eq!(parsed.filter_tokens, vec!["+work"]);
+    }
+
+    #[test]
+    fn translates_numeric_and_uuid_filters() {
+        let tokens = args(&["1", "8a3a6a2c-3f4e-4a7c-9b1a-2f6d1b1a9c10"]);
+        assert_eq!(
+            translate_filter_tokens(&tokens),
+            "id:1 uuid:8a3a6a2c-3f4e-4a7c-9b1a-2f6d1b1a9c10"
+        );
+    }
+
+    #[test]
+    fn parses_task_spec() {
+        let spec = parse_task_spec(&args(&[
+            "Buy",
+            "milk",
+            "project:Home",
+            "+errand",
+            "due:tomorrow",
+        ]));
+        assert_eq!(spec.description_words, vec!["Buy", "milk"]);
+        assert_eq!(spec.attributes.get("project").unwrap(), "Home");
+        assert_eq!(spec.attributes.get("due").unwrap(), "tomorrow");
+        assert_eq!(spec.add_tags, vec!["errand"]);
+    }
+}

@@ -2023,10 +2023,11 @@ async fn complete_task(
     let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "complete");
 
     db::begin(conn).await?;
-    let result: Result<(DomainTask, Vec<Uuid>), ApiError> = async {
+    let result: Result<(DomainTask, Vec<Uuid>, DomainTask), ApiError> = async {
         let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let snapshot = all[idx].clone();
+        let before = snapshot.clone();
         let mut task = snapshot.clone();
         let etag = task_etag(&task);
         check_if_match(&headers, &etag, false)?;
@@ -2052,11 +2053,11 @@ async fn complete_task(
         }
         let created_uuids = Vec::new();
         record_undo(conn, &profile, "complete", &ctx, &snapshots, &created_uuids).await?;
-        Ok((task, created_uuids))
+        Ok((task, created_uuids, before))
     }
     .await;
 
-    let (task, created_uuids) = match result {
+    let (task, created_uuids, before) = match result {
         Ok(outcome) => {
             db::commit(conn).await?;
             outcome
@@ -2082,6 +2083,8 @@ async fn complete_task(
         &urgency_config(&snapshot.values),
     )
     .await?;
+    let all_tasks = db::load_tasks(conn, &profile).await?;
+    maybe_nag(&snapshot.values, &[before], &all_tasks, &ctx);
     let body = TaskMutationResult {
         task: api_task,
         created,
@@ -2108,10 +2111,11 @@ async fn start_task(
     let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "start");
 
     db::begin(conn).await?;
-    let result: Result<DomainTask, ApiError> = async {
+    let result: Result<(DomainTask, DomainTask), ApiError> = async {
         let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let snapshot = all[idx].clone();
+        let before = snapshot.clone();
         let mut task = snapshot.clone();
         let etag = task_etag(&task);
         check_if_match(&headers, &etag, false)?;
@@ -2142,11 +2146,11 @@ async fn start_task(
             push_unique_snapshot(&mut snapshots, old_parent);
         }
         record_undo(conn, &profile, "start", &ctx, &snapshots, &[]).await?;
-        Ok(task)
+        Ok((task, before))
     }
     .await;
 
-    let task = match result {
+    let (task, before) = match result {
         Ok(task) => {
             db::commit(conn).await?;
             task
@@ -2164,6 +2168,8 @@ async fn start_task(
         &urgency_config(&snapshot.values),
     )
     .await?;
+    let all_tasks = db::load_tasks(conn, &profile).await?;
+    maybe_nag(&snapshot.values, &[before], &all_tasks, &ctx);
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -3050,6 +3056,61 @@ fn action_error(identifier: Option<String>, err: ApiError) -> ActionError {
     )
 }
 
+fn maybe_nag(
+    config: &BTreeMap<String, String>,
+    modified: &[DomainTask],
+    current: &[DomainTask],
+    ctx: &TimeContext,
+) {
+    let Some(message) = config
+        .get("nag")
+        .map(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    if modified.is_empty() {
+        return;
+    }
+    let urgency_cfg = urgency_config(config);
+    let current_computed = compute_all_with_config(current, ctx, &urgency_cfg);
+    for before in modified {
+        if before.tags.iter().any(|tag| tag == "nonag") {
+            continue;
+        }
+        let mut scenario = current.to_vec();
+        let mut replaced = false;
+        for task in &mut scenario {
+            if task.uuid == before.uuid {
+                *task = before.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            scenario.push(before.clone());
+        }
+        let scenario_computed = compute_all_with_config(&scenario, ctx, &urgency_cfg);
+        let Some(before_urgency) = scenario_computed.get(&before.uuid).map(|c| c.urgency) else {
+            continue;
+        };
+        for candidate in current {
+            if candidate.uuid == before.uuid {
+                continue;
+            }
+            let Some(computed) = current_computed.get(&candidate.uuid) else {
+                continue;
+            };
+            if computed.virtual_tags.iter().any(|tag| tag == "READY")
+                && before_urgency < computed.urgency
+            {
+                hooks::push_feedback(message.to_string());
+                return;
+            }
+        }
+    }
+}
+
 async fn apply_task_action(
     State(state): State<crate::state::AppState>,
     headers: HeaderMap,
@@ -3115,388 +3176,404 @@ async fn apply_task_action(
     let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, action);
     db::begin(conn).await?;
 
-    let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64), ApiError> = async {
-        let selected = query::select_for_action(
-            &state,
-            conn,
-            &headers,
-            &profile,
-            &request.filter,
-            request.context.as_deref(),
-            &rc_pairs,
-        )
-        .await?;
-        let matched = selected.tasks.len() as i64;
-        let mut all = db::load_tasks(conn, &profile).await?;
-        let mut snapshots: Vec<DomainTask> = Vec::new();
-        let mut created_uuids: Vec<Uuid> = Vec::new();
-        let mut updated_uuids: Vec<Uuid> = Vec::new();
-        let mut errors: Vec<ActionError> = Vec::new();
-        let mut cascade_touched: HashSet<Uuid> = HashSet::new();
+    let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64, Vec<DomainTask>), ApiError> =
+        async {
+            let selected = query::select_for_action(
+                &state,
+                conn,
+                &headers,
+                &profile,
+                &request.filter,
+                request.context.as_deref(),
+                &rc_pairs,
+            )
+            .await?;
+            let matched = selected.tasks.len() as i64;
+            let mut all = db::load_tasks(conn, &profile).await?;
+            let mut snapshots: Vec<DomainTask> = Vec::new();
+            let mut created_uuids: Vec<Uuid> = Vec::new();
+            let mut updated_uuids: Vec<Uuid> = Vec::new();
+            let mut errors: Vec<ActionError> = Vec::new();
+            let mut cascade_touched: HashSet<Uuid> = HashSet::new();
+            let mut nag_candidates: Vec<DomainTask> = Vec::new();
 
-        for selected_task in &selected.tasks {
-            let uuid = selected_task.uuid;
-            let identifier = Some(selected_task.uuid.to_string());
-            let already_cascaded = matches!(action, "delete" | "modify" | "annotate" | "purge")
-                && cascade_touched.contains(&uuid);
-            let result: Result<ActionItem, ActionError> = async {
-                if already_cascaded {
-                    return Ok(ActionItem {
-                        updated: None,
-                        created: Vec::new(),
-                        snapshots: Vec::new(),
-                    });
-                }
-                let idx = all.iter().position(|t| t.uuid == uuid).ok_or_else(|| {
-                    ActionError::new(identifier.clone(), "not_found", "task no longer exists")
-                })?;
-                let current = all[idx].clone();
-                let now_string = format_utc(ctx.now);
-                match action {
-                    "complete" => {
-                        if !matches!(current.status, TaskStatus::Pending | TaskStatus::Waiting) {
-                            return Err(ActionError::new(
-                                identifier.clone(),
-                                "invalid_status",
-                                format!(
-                                    "task with status '{}' cannot be completed",
-                                    current.status
-                                ),
-                            ));
-                        }
-                        let mut task = current.clone();
-                        task.status = TaskStatus::Completed;
-                        task.end = Some(now_string.clone());
-                        task.modified = now_string.clone();
-                        task.revision += 1;
-                        hook_engine
-                            .on_modify(&current, &mut task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) = update_parent_mask(
-                            conn,
-                            &profile,
-                            &mut all,
-                            &task,
-                            &now_string,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?
-                        {
-                            push_unique_snapshot(&mut snapshots, old_parent);
-                        }
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "delete" => {
-                        if current.status == TaskStatus::Deleted {
-                            return Err(ActionError::new(
-                                identifier.clone(),
-                                "already_deleted",
-                                "task is already deleted",
-                            ));
-                        }
-                        let mut snapshots = Vec::new();
-                        let task = delete_task_with_cascade(
-                            conn,
-                            &profile,
-                            &mut all,
-                            idx,
-                            cascade,
-                            &now_string,
-                            &mut snapshots,
-                            &mut cascade_touched,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?;
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "start" => {
-                        if !matches!(current.status, TaskStatus::Pending | TaskStatus::Waiting) {
-                            return Err(ActionError::new(
-                                identifier.clone(),
-                                "invalid_status",
-                                format!("task with status '{}' cannot be started", current.status),
-                            ));
-                        }
-                        if current.start.is_some() {
-                            return Err(ActionError::new(
-                                identifier.clone(),
-                                "already_started",
-                                "task is already started",
-                            ));
-                        }
-                        let mut task = current.clone();
-                        task.start = Some(now_string.clone());
-                        reconcile_wait_status(&mut task, &ctx)
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        task.modified = now_string.clone();
-                        task.revision += 1;
-                        hook_engine
-                            .on_modify(&current, &mut task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) = update_parent_mask(
-                            conn,
-                            &profile,
-                            &mut all,
-                            &task,
-                            &now_string,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?
-                        {
-                            push_unique_snapshot(&mut snapshots, old_parent);
-                        }
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "stop" => {
-                        if current.start.is_none() {
-                            return Err(ActionError::new(
-                                identifier.clone(),
-                                "not_started",
-                                "task is not started",
-                            ));
-                        }
-                        let mut task = current.clone();
-                        task.start = None;
-                        task.modified = now_string.clone();
-                        task.revision += 1;
-                        hook_engine
-                            .on_modify(&current, &mut task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) = update_parent_mask(
-                            conn,
-                            &profile,
-                            &mut all,
-                            &task,
-                            &now_string,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?
-                        {
-                            push_unique_snapshot(&mut snapshots, old_parent);
-                        }
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "purge" => {
-                        let mut snapshots = Vec::new();
-                        purge_task_with_cascade(
-                            conn,
-                            &profile,
-                            &mut all,
-                            idx,
-                            cascade,
-                            &mut snapshots,
-                            &mut cascade_touched,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?;
-                        Ok(ActionItem {
+            for selected_task in &selected.tasks {
+                let uuid = selected_task.uuid;
+                let identifier = Some(selected_task.uuid.to_string());
+                let already_cascaded = matches!(action, "delete" | "modify" | "annotate" | "purge")
+                    && cascade_touched.contains(&uuid);
+                let result: Result<ActionItem, ActionError> = async {
+                    if already_cascaded {
+                        return Ok(ActionItem {
                             updated: None,
                             created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "modify" => {
-                        let modification = request
-                            .modification
-                            .as_ref()
-                            .expect("validated modification");
-                        let mut snapshots = Vec::new();
-                        let task = modify_task_with_cascade(
-                            conn,
-                            &profile,
-                            &mut all,
-                            idx,
-                            modification,
-                            cascade,
-                            &ctx,
-                            &now_string,
-                            &mut snapshots,
-                            &mut cascade_touched,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?;
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "annotate" => {
-                        let annotation = request.annotation.as_ref().expect("validated annotation");
-                        let modification = TaskModification {
-                            add_annotations: Some(vec![taskpacifist_api::AnnotationInput {
-                                description: annotation.description.trim().to_string(),
-                                entry: annotation.entry.clone(),
-                            }]),
-                            ..Default::default()
-                        };
-                        let mut snapshots = Vec::new();
-                        let task = modify_task_with_cascade(
-                            conn,
-                            &profile,
-                            &mut all,
-                            idx,
-                            &modification,
-                            cascade,
-                            &ctx,
-                            &now_string,
-                            &mut snapshots,
-                            &mut cascade_touched,
-                            &hook_engine,
-                        )
-                        .await
-                        .map_err(|e| action_error(identifier.clone(), e))?;
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots,
-                        })
-                    }
-                    "denotate" => {
-                        let mut task = current.clone();
-                        let before = task.annotations.len();
-                        match request.annotation_pattern.as_deref() {
-                            Some(pattern) if !pattern.trim().is_empty() => {
-                                if case_sensitive {
-                                    task.annotations
-                                        .retain(|ann| !ann.description.contains(pattern));
-                                } else {
-                                    let needle = pattern.to_lowercase();
-                                    task.annotations.retain(|ann| {
-                                        !ann.description.to_lowercase().contains(&needle)
-                                    });
-                                }
-                                if task.annotations.len() == before {
-                                    return Err(ActionError::new(
-                                        identifier.clone(),
-                                        "no_match",
-                                        format!("no annotation matches '{pattern}'"),
-                                    ));
-                                }
-                            }
-                            _ => {
-                                if task.annotations.pop().is_none() {
-                                    return Err(ActionError::new(
-                                        identifier.clone(),
-                                        "no_annotations",
-                                        "task has no annotations",
-                                    ));
-                                }
-                            }
-                        }
-                        task.modified = now_string;
-                        task.revision += 1;
-                        hook_engine
-                            .on_modify(&current, &mut task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        Ok(ActionItem {
-                            updated: Some(task),
-                            created: Vec::new(),
-                            snapshots: vec![current],
-                        })
-                    }
-                    "duplicate" => {
-                        let new_id = db::allocate_task_id(conn, &profile)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        let mut copy = duplicate_domain(&current, new_id, &now_string);
-                        reconcile_wait_status(&mut copy, &ctx)
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        hook_engine
-                            .on_add(&mut copy)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e.into()))?;
-                        db::insert_task(conn, &profile, &copy)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all.push(copy.clone());
-                        Ok(ActionItem {
-                            updated: Some(current),
-                            created: vec![copy],
                             snapshots: Vec::new(),
-                        })
+                        });
                     }
-                    _ => unreachable!("action validated"),
+                    let idx = all.iter().position(|t| t.uuid == uuid).ok_or_else(|| {
+                        ActionError::new(identifier.clone(), "not_found", "task no longer exists")
+                    })?;
+                    let current = all[idx].clone();
+                    let now_string = format_utc(ctx.now);
+                    match action {
+                        "complete" => {
+                            if !matches!(current.status, TaskStatus::Pending | TaskStatus::Waiting)
+                            {
+                                return Err(ActionError::new(
+                                    identifier.clone(),
+                                    "invalid_status",
+                                    format!(
+                                        "task with status '{}' cannot be completed",
+                                        current.status
+                                    ),
+                                ));
+                            }
+                            nag_candidates.push(current.clone());
+                            let mut task = current.clone();
+                            task.status = TaskStatus::Completed;
+                            task.end = Some(now_string.clone());
+                            task.modified = now_string.clone();
+                            task.revision += 1;
+                            hook_engine
+                                .on_modify(&current, &mut task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e.into()))?;
+                            db::update_task(conn, &profile, &task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            all[idx] = task.clone();
+                            let mut snapshots = vec![current];
+                            if let Some((old_parent, _)) = update_parent_mask(
+                                conn,
+                                &profile,
+                                &mut all,
+                                &task,
+                                &now_string,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?
+                            {
+                                push_unique_snapshot(&mut snapshots, old_parent);
+                            }
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "delete" => {
+                            if current.status == TaskStatus::Deleted {
+                                return Err(ActionError::new(
+                                    identifier.clone(),
+                                    "already_deleted",
+                                    "task is already deleted",
+                                ));
+                            }
+                            let mut snapshots = Vec::new();
+                            let task = delete_task_with_cascade(
+                                conn,
+                                &profile,
+                                &mut all,
+                                idx,
+                                cascade,
+                                &now_string,
+                                &mut snapshots,
+                                &mut cascade_touched,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?;
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "start" => {
+                            if !matches!(current.status, TaskStatus::Pending | TaskStatus::Waiting)
+                            {
+                                return Err(ActionError::new(
+                                    identifier.clone(),
+                                    "invalid_status",
+                                    format!(
+                                        "task with status '{}' cannot be started",
+                                        current.status
+                                    ),
+                                ));
+                            }
+                            if current.start.is_some() {
+                                return Err(ActionError::new(
+                                    identifier.clone(),
+                                    "already_started",
+                                    "task is already started",
+                                ));
+                            }
+                            nag_candidates.push(current.clone());
+                            let mut task = current.clone();
+                            task.start = Some(now_string.clone());
+                            reconcile_wait_status(&mut task, &ctx)
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            task.modified = now_string.clone();
+                            task.revision += 1;
+                            hook_engine
+                                .on_modify(&current, &mut task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e.into()))?;
+                            db::update_task(conn, &profile, &task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            all[idx] = task.clone();
+                            let mut snapshots = vec![current];
+                            if let Some((old_parent, _)) = update_parent_mask(
+                                conn,
+                                &profile,
+                                &mut all,
+                                &task,
+                                &now_string,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?
+                            {
+                                push_unique_snapshot(&mut snapshots, old_parent);
+                            }
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "stop" => {
+                            if current.start.is_none() {
+                                return Err(ActionError::new(
+                                    identifier.clone(),
+                                    "not_started",
+                                    "task is not started",
+                                ));
+                            }
+                            let mut task = current.clone();
+                            task.start = None;
+                            task.modified = now_string.clone();
+                            task.revision += 1;
+                            hook_engine
+                                .on_modify(&current, &mut task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e.into()))?;
+                            db::update_task(conn, &profile, &task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            all[idx] = task.clone();
+                            let mut snapshots = vec![current];
+                            if let Some((old_parent, _)) = update_parent_mask(
+                                conn,
+                                &profile,
+                                &mut all,
+                                &task,
+                                &now_string,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?
+                            {
+                                push_unique_snapshot(&mut snapshots, old_parent);
+                            }
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "purge" => {
+                            let mut snapshots = Vec::new();
+                            purge_task_with_cascade(
+                                conn,
+                                &profile,
+                                &mut all,
+                                idx,
+                                cascade,
+                                &mut snapshots,
+                                &mut cascade_touched,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?;
+                            Ok(ActionItem {
+                                updated: None,
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "modify" => {
+                            let modification = request
+                                .modification
+                                .as_ref()
+                                .expect("validated modification");
+                            let mut snapshots = Vec::new();
+                            let task = modify_task_with_cascade(
+                                conn,
+                                &profile,
+                                &mut all,
+                                idx,
+                                modification,
+                                cascade,
+                                &ctx,
+                                &now_string,
+                                &mut snapshots,
+                                &mut cascade_touched,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?;
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "annotate" => {
+                            let annotation =
+                                request.annotation.as_ref().expect("validated annotation");
+                            let modification = TaskModification {
+                                add_annotations: Some(vec![taskpacifist_api::AnnotationInput {
+                                    description: annotation.description.trim().to_string(),
+                                    entry: annotation.entry.clone(),
+                                }]),
+                                ..Default::default()
+                            };
+                            let mut snapshots = Vec::new();
+                            let task = modify_task_with_cascade(
+                                conn,
+                                &profile,
+                                &mut all,
+                                idx,
+                                &modification,
+                                cascade,
+                                &ctx,
+                                &now_string,
+                                &mut snapshots,
+                                &mut cascade_touched,
+                                &hook_engine,
+                            )
+                            .await
+                            .map_err(|e| action_error(identifier.clone(), e))?;
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots,
+                            })
+                        }
+                        "denotate" => {
+                            let mut task = current.clone();
+                            let before = task.annotations.len();
+                            match request.annotation_pattern.as_deref() {
+                                Some(pattern) if !pattern.trim().is_empty() => {
+                                    if case_sensitive {
+                                        task.annotations
+                                            .retain(|ann| !ann.description.contains(pattern));
+                                    } else {
+                                        let needle = pattern.to_lowercase();
+                                        task.annotations.retain(|ann| {
+                                            !ann.description.to_lowercase().contains(&needle)
+                                        });
+                                    }
+                                    if task.annotations.len() == before {
+                                        return Err(ActionError::new(
+                                            identifier.clone(),
+                                            "no_match",
+                                            format!("no annotation matches '{pattern}'"),
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    if task.annotations.pop().is_none() {
+                                        return Err(ActionError::new(
+                                            identifier.clone(),
+                                            "no_annotations",
+                                            "task has no annotations",
+                                        ));
+                                    }
+                                }
+                            }
+                            task.modified = now_string;
+                            task.revision += 1;
+                            hook_engine
+                                .on_modify(&current, &mut task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e.into()))?;
+                            db::update_task(conn, &profile, &task)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            all[idx] = task.clone();
+                            Ok(ActionItem {
+                                updated: Some(task),
+                                created: Vec::new(),
+                                snapshots: vec![current],
+                            })
+                        }
+                        "duplicate" => {
+                            let new_id = db::allocate_task_id(conn, &profile)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            let mut copy = duplicate_domain(&current, new_id, &now_string);
+                            reconcile_wait_status(&mut copy, &ctx)
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            hook_engine
+                                .on_add(&mut copy)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e.into()))?;
+                            db::insert_task(conn, &profile, &copy)
+                                .await
+                                .map_err(|e| action_error(identifier.clone(), e))?;
+                            all.push(copy.clone());
+                            Ok(ActionItem {
+                                updated: Some(current),
+                                created: vec![copy],
+                                snapshots: Vec::new(),
+                            })
+                        }
+                        _ => unreachable!("action validated"),
+                    }
                 }
-            }
-            .await;
+                .await;
 
-            match result {
-                Ok(item) => {
-                    for snapshot in item.snapshots {
-                        push_unique_snapshot(&mut snapshots, snapshot);
-                    }
-                    if let Some(updated) = &item.updated {
-                        if action != "duplicate" {
-                            updated_uuids.push(updated.uuid);
+                match result {
+                    Ok(item) => {
+                        for snapshot in item.snapshots {
+                            push_unique_snapshot(&mut snapshots, snapshot);
+                        }
+                        if let Some(updated) = &item.updated {
+                            if action != "duplicate" {
+                                updated_uuids.push(updated.uuid);
+                            }
+                        }
+                        for created in &item.created {
+                            created_uuids.push(created.uuid);
                         }
                     }
-                    for created in &item.created {
-                        created_uuids.push(created.uuid);
-                    }
-                }
-                Err(err) => {
-                    errors.push(err);
-                    if request.atomic {
-                        break;
+                    Err(err) => {
+                        errors.push(err);
+                        if request.atomic {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        if request.atomic && !errors.is_empty() {
-            return Ok((Vec::new(), Vec::new(), errors, matched));
+            if request.atomic && !errors.is_empty() {
+                return Ok((Vec::new(), Vec::new(), errors, matched, Vec::new()));
+            }
+            record_undo(conn, &profile, action, &ctx, &snapshots, &created_uuids).await?;
+            Ok((
+                updated_uuids,
+                created_uuids,
+                errors,
+                matched,
+                nag_candidates,
+            ))
         }
-        record_undo(conn, &profile, action, &ctx, &snapshots, &created_uuids).await?;
-        Ok((updated_uuids, created_uuids, errors, matched))
-    }
-    .await;
+        .await;
 
-    let (updated_uuids, created_uuids, errors, matched) = match outcome {
+    let (updated_uuids, created_uuids, errors, matched, nag_candidates) = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
             db::rollback(conn).await;
@@ -3526,6 +3603,10 @@ async fn apply_task_action(
         return Err(err);
     }
 
+    if matches!(action, "complete" | "start") && !nag_candidates.is_empty() {
+        let all_tasks = db::load_tasks(conn, &profile).await?;
+        maybe_nag(&snapshot.values, &nag_candidates, &all_tasks, &ctx);
+    }
     let tasks = api_tasks_for_uuids(
         conn,
         &profile,

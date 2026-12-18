@@ -1526,3 +1526,103 @@ async fn golden_log_append_prepend_and_purge_match_taskwarrior() {
     assert!(!ours.status.success());
     check("after invalid task error");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_nag_matches_taskwarrior() {
+    let Some(golden) = Golden::start("golden-nag").await else {
+        return;
+    };
+    golden.both_add(&["Low task", "priority:L"]);
+    golden.both_add(&["High task", "priority:H"]);
+
+    let real = golden.real_verbose(&["1", "start"]);
+    let ours = golden.ours(&["1", "start"]);
+    assert!(
+        real.status.success(),
+        "real start failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "our start failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("You have more urgent tasks."),
+        "real stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ours.stderr).contains("You have more urgent tasks."),
+        "our stderr: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+
+    golden.both_add(&["Low nonag task", "priority:L", "+nonag"]);
+    let real = golden.real_verbose(&["3", "start"]);
+    let ours = golden.ours(&["3", "start"]);
+    assert!(real.status.success());
+    assert!(ours.status.success());
+    assert!(
+        !String::from_utf8_lossy(&real.stderr).contains("You have more urgent tasks."),
+        "real nonag stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&ours.stderr).contains("You have more urgent tasks."),
+        "our nonag stderr: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+
+    golden.both_add(&["Another low task", "priority:L"]);
+    let real = golden.real_verbose(&["rc.nag=Custom nag.", "4", "start"]);
+    let ours = golden.ours(&["rc.nag=Custom nag.", "4", "start"]);
+    assert!(
+        real.status.success(),
+        "real custom nag start failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "our custom nag start failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("Custom nag."),
+        "real custom nag stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ours.stderr).contains("Custom nag."),
+        "our custom nag stderr: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+
+    let Some(done_golden) = Golden::start("golden-nag-done").await else {
+        return;
+    };
+    done_golden.both_add(&["Low done task", "priority:L"]);
+    done_golden.both_add(&["High pending task", "priority:H"]);
+    let real = done_golden.real_verbose(&["1", "done"]);
+    let ours = done_golden.ours(&["1", "done"]);
+    assert!(
+        real.status.success(),
+        "real done failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "our done failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("You have more urgent tasks."),
+        "real done stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ours.stderr).contains("You have more urgent tasks."),
+        "our done stderr: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+}

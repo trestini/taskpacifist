@@ -15,6 +15,7 @@ pub fn default_config() -> BTreeMap<String, String> {
         ("search.case.sensitive", "1"),
         ("recurrence", "1"),
         ("hooks", "1"),
+        ("nag", "You have more urgent tasks."),
         ("recurrence.limit", "1"),
         ("recurrence.confirmation", "prompt"),
         ("gc", "1"),

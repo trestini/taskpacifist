@@ -223,6 +223,15 @@ Direct API calls run `on-add`/`on-modify`; `on-launch`/`on-exit` require a CLI
 hook session. Sessions are pruned on launch/exit by age and by the
 `TASKPACIFIST_HOOK_MAX_SESSIONS` cap (oldest evicted first).
 
+## Taskwarrior parity notes
+
+- `nag` (default `You have more urgent tasks.`) is emitted as feedback after
+  `complete`/`start` when a modified task is not tagged `nonag` and another
+  READY task has strictly higher urgency; set `nag=` to disable.
+- Hooks, recurrence masks/templates, urgency configuration/inheritance,
+  filters, reports, contexts, aliases, undo, log/append/prepend/purge and
+  import/export follow Taskwarrior 3 behavior as covered by golden tests.
+
 ## Production hardening
 
 - Per-principal token-bucket rate limiting returns `429` problem

@@ -231,6 +231,7 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
     let year_start = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today);
     let year_end = NaiveDate::from_ymd_opt(today.year(), 12, 31).unwrap_or(today);
 
+    let latest_id = tasks.iter().map(|t| t.id).max().unwrap_or(0);
     let mut out = HashMap::with_capacity(tasks.len());
     for task in tasks {
         let is_blocked = blocked_by_other.get(&task.uuid).copied().unwrap_or(false);
@@ -259,9 +260,6 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
         if task.scheduled.is_some() {
             vtags.insert("SCHEDULED".into());
         }
-        if task.due.is_some() {
-            vtags.insert("DUE".into());
-        }
         if task.until.is_some() {
             vtags.insert("UNTIL".into());
         }
@@ -281,35 +279,38 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
         if is_blocking {
             vtags.insert("BLOCKING".into());
         }
+        if task.id == latest_id {
+            vtags.insert("LATEST".into());
+        }
 
         let due_dt = parse_stored(&task.due);
         let scheduled_dt = parse_stored(&task.scheduled);
         let wait_dt = parse_stored(&task.wait);
-        let open = task.is_open() && task.status != TaskStatus::Recurring;
+        let active_status = !matches!(task.status, TaskStatus::Completed | TaskStatus::Deleted);
 
         let is_ready = task.status == TaskStatus::Pending
             && !is_blocked
-            && scheduled_dt.map(|d| d <= now).unwrap_or(true)
+            && scheduled_dt.map(|d| d < now).unwrap_or(true)
             && wait_dt.map(|d| d <= now).unwrap_or(true);
         if is_ready {
             vtags.insert("READY".into());
         }
 
-        if let Some(due) = due_dt {
-            if open && due < now {
-                vtags.insert("OVERDUE".into());
-            }
-            if let Some(due_date) = Some(local_date_of(due, ctx)) {
+        if active_status {
+            if let Some(due) = due_dt {
+                if task.status != TaskStatus::Recurring && due < now {
+                    vtags.insert("OVERDUE".into());
+                }
+                let due_date = local_date_of(due, ctx);
                 if due_date == today {
                     vtags.insert("DUETODAY".into());
                     vtags.insert("TODAY".into());
                 } else if due_date == today - Duration::days(1) {
-                    vtags.insert("DUEYESTERDAY".into());
                     vtags.insert("YESTERDAY".into());
                 } else if due_date == today + Duration::days(1) {
-                    vtags.insert("DUETOMORROW".into());
+                    vtags.insert("TOMORROW".into());
                 }
-                if due <= now + Duration::days(7) {
+                if due_date >= today && due_date < today + Duration::days(7) {
                     vtags.insert("DUE".into());
                 }
                 if due_date >= week_start && due_date <= week_end {
@@ -342,6 +343,15 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
     out
 }
 
+fn urgency_count_factor(count: usize) -> f64 {
+    match count {
+        0 => 0.0,
+        1 => 0.8,
+        2 => 0.9,
+        _ => 1.0,
+    }
+}
+
 fn calculate_urgency(
     task: &Task,
     is_blocked: bool,
@@ -350,30 +360,35 @@ fn calculate_urgency(
     scheduled: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> f64 {
+    // Mirrors Taskwarrior 3.x defaults in src/Task.cpp.
     let mut value = 0.0;
     if task.project.is_some() {
-        value += 1.0; // urgency.project.coefficient
+        value += 1.0;
     }
     if task.start.is_some() {
-        value += 4.0; // urgency.active.coefficient
+        value += 4.0;
     }
     if let Some(scheduled) = scheduled {
-        if scheduled <= now + Duration::days(7) {
-            value += 5.0; // urgency.scheduled.coefficient
+        if scheduled < now {
+            value += 5.0;
         }
     }
-    if task.status == TaskStatus::Waiting {
-        value -= 3.0; // urgency.waiting.coefficient
+    let waiting = task.status == TaskStatus::Waiting
+        || (task.status == TaskStatus::Pending
+            && task
+                .wait
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(false));
+    if waiting {
+        value -= 3.0;
     }
     if is_blocked {
-        value -= 5.0; // urgency.blocked.coefficient
+        value -= 5.0;
     }
-    if !task.annotations.is_empty() {
-        value += 1.0; // urgency.annotations.coefficient
-    }
-    if !task.tags.is_empty() {
-        value += 1.0; // urgency.tags.coefficient
-    }
+    value += urgency_count_factor(task.annotations.len());
+    value += urgency_count_factor(task.tags.len());
     match task.priority.as_deref() {
         Some("H") => value += 6.0,
         Some("M") => value += 3.9,
@@ -381,23 +396,19 @@ fn calculate_urgency(
         _ => {}
     }
     if let Some(due) = due {
-        let factor = if due <= now {
+        // Linear ramp from 0.2 (14+ days away) to 1.0 (7+ days overdue).
+        let days_overdue = (now - due).num_seconds() as f64 / 86_400.0;
+        let factor = if days_overdue >= 7.0 {
             1.0
-        } else if due <= now + Duration::days(1) {
-            0.8
-        } else if due <= now + Duration::days(7) {
-            0.6
-        } else if due <= now + Duration::days(14) {
-            0.4
-        } else if due <= now + Duration::days(30) {
-            0.2
+        } else if days_overdue >= -14.0 {
+            ((days_overdue + 14.0) * 0.8 / 21.0) + 0.2
         } else {
-            0.0
+            0.2
         };
-        value += 12.0 * factor; // urgency.due.coefficient
+        value += 12.0 * factor;
     }
     if is_blocking {
-        value += 8.0; // urgency.blocking.coefficient
+        value += 8.0;
     }
     let entry = task
         .entry
@@ -405,15 +416,14 @@ fn calculate_urgency(
         .ok()
         .or_else(|| parse_datetime(&task.entry, &TimeContext::new(now, chrono_tz::UTC)).ok());
     if let Some(entry) = entry {
-        let age_days = (now - entry).num_seconds() as f64 / 86_400.0;
-        let capped = age_days.clamp(0.0, 365.0) / 365.0;
-        value += 2.0 * capped; // urgency.age.coefficient / urgency.age.max
+        let age_days = ((now - entry).num_seconds() / 86_400).max(0) as f64;
+        let capped = age_days.min(365.0) / 365.0;
+        value += 2.0 * capped;
     }
     if task.has_tag("next") {
-        value += 15.0; // urgency.user.tag.next.coefficient
+        value += 15.0;
     }
-    // Round to avoid noisy floating point output.
-    (value * 1000.0).round() / 1000.0
+    (value * 100_000.0).round() / 100_000.0
 }
 
 pub fn now_string(ctx: &TimeContext) -> String {

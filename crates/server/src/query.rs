@@ -326,12 +326,11 @@ pub fn to_export_task(task: &Task, computed: &Computed) -> TaskExport {
     if !task.depends.is_empty() {
         fields.insert(
             "depends".to_string(),
-            Value::String(
+            Value::Array(
                 task.depends
                     .iter()
-                    .map(|u| u.to_string())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                    .map(|u| Value::String(u.to_string()))
+                    .collect(),
             ),
         );
     }
@@ -342,11 +341,24 @@ pub fn to_export_task(task: &Task, computed: &Computed) -> TaskExport {
         fields.insert(k.clone(), v.clone());
     }
 
+    let export_id = if matches!(
+        task.status,
+        taskpacifist_core::TaskStatus::Completed | taskpacifist_core::TaskStatus::Deleted
+    ) {
+        0
+    } else {
+        task.id
+    };
     TaskExport {
-        id: task.id,
+        id: export_id,
         uuid: task.uuid.to_string(),
         description: task.description.clone(),
-        status: task.status,
+        // Taskwarrior 3 stores waiting tasks as pending with a future wait.
+        status: if task.status == taskpacifist_core::TaskStatus::Waiting {
+            taskpacifist_core::TaskStatus::Pending
+        } else {
+            task.status
+        },
         fields,
     }
 }

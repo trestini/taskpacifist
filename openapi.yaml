@@ -753,10 +753,9 @@ paths:
       summary: Export tasks in Taskwarrior JSON format
       description: |
         Safe query returning tasks in the Taskwarrior JSON export shape (compact
-        UTC timestamps, tags array, annotations array, depends as a
-        comma-separated string). Request an array with
-        `Accept: application/json` or newline-delimited objects with
-        `Accept: application/x-ndjson`.
+        UTC timestamps, tags array, annotations array, depends as an array of
+        UUIDs). Request an array with `Accept: application/json` or
+        newline-delimited objects with `Accept: application/x-ndjson`.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
       requestBody:
@@ -1914,8 +1913,11 @@ components:
           items:
             $ref: '#/components/schemas/Annotation'
         depends:
-          type: string
-          description: Comma-separated dependency UUIDs.
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Dependency UUIDs.
         urgency:
           type: number
       additionalProperties: true

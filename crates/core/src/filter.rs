@@ -191,8 +191,8 @@ fn modifier_operator(name: &str) -> Option<AttributeOperator> {
         "endswith" | "right" => Some(AttributeOperator::EndsWith),
         "word" => Some(AttributeOperator::Word),
         "noword" | "notword" => Some(AttributeOperator::NotWord),
-        "before" => Some(AttributeOperator::Before),
-        "after" => Some(AttributeOperator::After),
+        "before" | "below" | "under" => Some(AttributeOperator::Before),
+        "after" | "above" | "over" => Some(AttributeOperator::After),
         "by" => Some(AttributeOperator::By),
         "none" => Some(AttributeOperator::None),
         "any" => Some(AttributeOperator::Any),
@@ -370,24 +370,25 @@ fn value_as_string(value: &Option<Value>) -> String {
 }
 
 fn compare_string(attr: &str, value: &str, operator: AttributeOperator) -> bool {
-    let a = attr.to_ascii_lowercase();
-    let v = value.to_ascii_lowercase();
+    // Taskwarrior 3 defaults to case-sensitive matching for text attributes.
+    let a = attr;
+    let v = value;
     match operator {
         AttributeOperator::Is => a == v,
         AttributeOperator::IsNot => a != v,
-        AttributeOperator::Contains => a.contains(&v),
-        AttributeOperator::DoesNotContain => !a.contains(&v),
-        AttributeOperator::StartsWith => a.starts_with(&v),
-        AttributeOperator::EndsWith => a.ends_with(&v),
+        AttributeOperator::Contains => a.contains(v),
+        AttributeOperator::DoesNotContain => !a.contains(v),
+        AttributeOperator::StartsWith => a.starts_with(v),
+        AttributeOperator::EndsWith => a.ends_with(v),
         AttributeOperator::Word => a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v),
         AttributeOperator::NotWord => !a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v),
         AttributeOperator::Regex => RegexBuilder::new(value)
-            .case_insensitive(true)
+            .case_insensitive(false)
             .build()
             .map(|r| r.is_match(attr))
             .unwrap_or(false),
         AttributeOperator::NotRegex => RegexBuilder::new(value)
-            .case_insensitive(true)
+            .case_insensitive(false)
             .build()
             .map(|r| !r.is_match(attr))
             .unwrap_or(false),
@@ -454,8 +455,9 @@ fn eval_attribute(
     }
 
     if lower == "status" {
-        let status = task.status.as_str();
-        return compare_string(status, &val, operator);
+        let status = task.status.as_str().to_ascii_lowercase();
+        let value = val.to_ascii_lowercase();
+        return compare_string(&status, &value, operator);
     }
 
     if lower == "uuid" {

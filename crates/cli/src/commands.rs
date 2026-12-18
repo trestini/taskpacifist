@@ -185,7 +185,11 @@ async fn add(
     let (task, _): (Task, _) = client
         .request_json("POST", "/tasks", rc, Some(&body), &[])
         .await?;
-    println!("Created task {}.", task.id);
+    if task.status == taskpacifist_api::Status::Recurring {
+        println!("Created task {} (recurrence template).", task.id);
+    } else {
+        println!("Created task {}.", task.id);
+    }
     Ok(())
 }
 

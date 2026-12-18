@@ -40,10 +40,7 @@ impl TaskStatus {
     }
 
     pub fn is_open(self) -> bool {
-        matches!(
-            self,
-            TaskStatus::Pending | TaskStatus::Waiting | TaskStatus::Recurring
-        )
+        matches!(self, TaskStatus::Pending | TaskStatus::Waiting)
     }
 }
 
@@ -78,6 +75,7 @@ pub struct Task {
     pub recur: Option<String>,
     pub rtype: Option<String>,
     pub mask: Option<String>,
+    pub imask: Option<i64>,
     pub parent: Option<Uuid>,
     pub tags: Vec<String>,
     pub annotations: Vec<Annotation>,
@@ -123,6 +121,7 @@ impl Task {
             "recur" => self.recur.clone(),
             "rtype" => self.rtype.clone(),
             "mask" => self.mask.clone(),
+            "imask" => self.imask.map(|i| i.to_string()),
             "parent" => self.parent.map(|u| u.to_string()),
             "tags" => Some(self.tags.join(",")),
             "depends" => Some(
@@ -249,7 +248,21 @@ pub fn compute_all_with_config(
         let is_blocking = blocking.contains(&task.uuid);
 
         let mut vtags: BTreeSet<String> = BTreeSet::new();
-        vtags.insert(task.status.as_str().to_ascii_uppercase());
+        match task.status {
+            TaskStatus::Pending => {
+                vtags.insert("PENDING".into());
+            }
+            TaskStatus::Completed => {
+                vtags.insert("COMPLETED".into());
+            }
+            TaskStatus::Deleted => {
+                vtags.insert("DELETED".into());
+            }
+            TaskStatus::Waiting => {
+                vtags.insert("WAITING".into());
+            }
+            TaskStatus::Recurring => {}
+        }
         if task.start.is_some() {
             vtags.insert("ACTIVE".into());
         }
@@ -274,9 +287,9 @@ pub fn compute_all_with_config(
         if task.until.is_some() {
             vtags.insert("UNTIL".into());
         }
-        if task.recur.is_some() {
-            vtags.insert("RECURRING".into());
+        if task.mask.is_some() {
             vtags.insert("PARENT".into());
+            vtags.insert("TEMPLATE".into());
         }
         if task.parent.is_some() {
             vtags.insert("CHILD".into());

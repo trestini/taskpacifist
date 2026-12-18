@@ -400,6 +400,7 @@ mod tests {
             recur: None,
             rtype: None,
             mask: None,
+            imask: None,
             parent: None,
             tags: vec!["next".into(), "mytag".into()],
             annotations: Vec::new(),

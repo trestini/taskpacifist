@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use taskpacifist_core::{Annotation, Task, TaskStatus};
+use taskpacifist_core::{Annotation, Task, TaskStatus, TimeContext, plan_recurrence};
 use turso::{Connection, Row, Value, params_from_iter};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 
-const TASK_COLUMNS: &str = "uuid, id, description, status, project, priority, due, scheduled, wait, until, entry, modified, start, end, recur, rtype, mask, parent, tags, annotations, depends, udas, revision";
+const TASK_COLUMNS: &str = "uuid, id, description, status, project, priority, due, scheduled, wait, until, entry, modified, start, end, recur, rtype, mask, parent, tags, annotations, depends, udas, revision, imask";
 
 pub async fn init_schema(conn: &Connection) -> Result<(), ApiError> {
     conn.execute_batch(
@@ -36,6 +36,7 @@ pub async fn init_schema(conn: &Connection) -> Result<(), ApiError> {
             recur TEXT,
             rtype TEXT,
             mask TEXT,
+            imask INTEGER,
             parent TEXT,
             tags TEXT NOT NULL,
             annotations TEXT NOT NULL,
@@ -83,6 +84,27 @@ pub async fn init_schema(conn: &Connection) -> Result<(), ApiError> {
         "#,
     )
     .await?;
+    let mut rows = conn
+        .query(
+            "PRAGMA table_info(tasks)",
+            params_from_iter(Vec::<Value>::new()),
+        )
+        .await?;
+    let mut has_imask = false;
+    while let Some(row) = rows.next().await? {
+        if let Ok(Value::Text(name)) = row.get_value(1) {
+            if name == "imask" {
+                has_imask = true;
+            }
+        }
+    }
+    if !has_imask {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN imask INTEGER",
+            params_from_iter(Vec::<Value>::new()),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -228,6 +250,16 @@ fn row_required_text(row: &Row, idx: usize) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::internal(format!("column {idx} is unexpectedly NULL")))
 }
 
+fn row_nullable_int(row: &Row, idx: usize) -> Result<Option<i64>, ApiError> {
+    match row.get_value(idx)? {
+        Value::Null => Ok(None),
+        Value::Integer(n) => Ok(Some(n)),
+        other => Err(ApiError::internal(format!(
+            "unexpected integer column at index {idx}: {other:?}"
+        ))),
+    }
+}
+
 fn row_int(row: &Row, idx: usize) -> Result<i64, ApiError> {
     match row.get_value(idx)? {
         Value::Integer(n) => Ok(n),
@@ -278,6 +310,7 @@ fn row_to_task(row: &Row) -> Result<Task, ApiError> {
     let udas: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&row_required_text(row, 21)?)?;
     let revision = row_int(row, 22)?;
+    let imask = row_nullable_int(row, 23)?;
 
     Ok(Task {
         uuid,
@@ -297,6 +330,7 @@ fn row_to_task(row: &Row) -> Result<Task, ApiError> {
         recur,
         rtype,
         mask,
+        imask,
         parent,
         tags,
         annotations,
@@ -314,6 +348,29 @@ pub async fn load_tasks(conn: &Connection, profile: &str) -> Result<Vec<Task>, A
         tasks.push(row_to_task(&row)?);
     }
     Ok(tasks)
+}
+
+pub async fn refresh_recurrence(
+    conn: &Connection,
+    profile: &str,
+    tasks: &mut Vec<Task>,
+    ctx: &TimeContext,
+    limit: i64,
+) -> Result<(), ApiError> {
+    let plan = plan_recurrence(tasks, ctx, limit);
+    for updated in plan.updated {
+        if let Some(idx) = tasks.iter().position(|t| t.uuid == updated.uuid) {
+            tasks[idx] = updated.clone();
+        }
+        update_task(conn, profile, &updated).await?;
+    }
+    for mut child in plan.created {
+        let id = allocate_task_id(conn, profile).await?;
+        child.id = id;
+        insert_task(conn, profile, &child).await?;
+        tasks.push(child);
+    }
+    Ok(())
 }
 
 fn opt_value(value: &Option<String>) -> Value {
@@ -356,18 +413,22 @@ fn task_values(profile: &str, task: &Task) -> Result<Vec<Value>, ApiError> {
         Value::Text(depends),
         Value::Text(udas),
         Value::Integer(task.revision),
+        match task.imask {
+            Some(value) => Value::Integer(value),
+            None => Value::Null,
+        },
     ])
 }
 
 pub async fn insert_task(conn: &Connection, profile: &str, task: &Task) -> Result<(), ApiError> {
-    let sql = "INSERT INTO tasks (profile, uuid, id, description, status, project, priority, due, scheduled, wait, until, entry, modified, start, end, recur, rtype, mask, parent, tags, annotations, depends, udas, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)";
+    let sql = "INSERT INTO tasks (profile, uuid, id, description, status, project, priority, due, scheduled, wait, until, entry, modified, start, end, recur, rtype, mask, parent, tags, annotations, depends, udas, revision, imask) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)";
     let values = task_values(profile, task)?;
     conn.execute(sql, params_from_iter(values)).await?;
     Ok(())
 }
 
 pub async fn update_task(conn: &Connection, profile: &str, task: &Task) -> Result<(), ApiError> {
-    let sql = "UPDATE tasks SET description = ?3, status = ?4, project = ?5, priority = ?6, due = ?7, scheduled = ?8, wait = ?9, until = ?10, entry = ?11, modified = ?12, start = ?13, end = ?14, recur = ?15, rtype = ?16, mask = ?17, parent = ?18, tags = ?19, annotations = ?20, depends = ?21, udas = ?22, revision = ?23 WHERE profile = ?1 AND uuid = ?2";
+    let sql = "UPDATE tasks SET description = ?3, status = ?4, project = ?5, priority = ?6, due = ?7, scheduled = ?8, wait = ?9, until = ?10, entry = ?11, modified = ?12, start = ?13, end = ?14, recur = ?15, rtype = ?16, mask = ?17, parent = ?18, tags = ?19, annotations = ?20, depends = ?21, udas = ?22, revision = ?23, imask = ?24 WHERE profile = ?1 AND uuid = ?2";
     let mut values = task_values(profile, task)?;
     // drop the id column, which is immutable and not part of the UPDATE
     values.remove(2);

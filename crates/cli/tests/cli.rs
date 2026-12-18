@@ -173,23 +173,30 @@ async fn cli_phase4_and_phase6_commands() {
     );
     run_ok(&url, &["add", "Other", "task", "project:Work"]);
 
-    let out = run_ok(&url, &["1", "duplicate"]);
-    assert!(out.contains("Duplicated task 1 as 3."), "{out}");
+    let out = run_ok(&url, &["2", "duplicate"]);
+    assert!(out.contains("Duplicated task 2 as 4."), "{out}");
     let out = run_ok(&url, &["list"]);
-    assert_eq!(out.matches("Recurring task").count(), 2, "{out}");
+    assert_eq!(out.matches("Other task").count(), 2, "{out}");
+    assert_eq!(out.matches("Recurring task").count(), 1, "{out}");
 
     let out = run_ok(&url, &["undo"]);
     assert!(out.contains("Undid duplicate."), "{out}");
     let out = run_ok(&url, &["list"]);
+    assert_eq!(out.matches("Other task").count(), 1, "{out}");
     assert_eq!(out.matches("Recurring task").count(), 1, "{out}");
 
-    let out = run_ok(&url, &["1", "done"]);
-    assert!(out.contains("Completed task 1"), "{out}");
+    let out = run_ok(
+        &url,
+        &["status:pending", "description.has:Recurring", "done"],
+    );
+    assert!(out.contains("Completed task"), "{out}");
     let out = run_ok(&url, &["list"]);
-    assert!(out.contains("Recurring task"), "{out}");
+    assert!(!out.contains("Recurring task"), "{out}");
     let out = run_ok(&url, &["undo"]);
     assert!(out.contains("Undid complete."), "{out}");
-    assert!(out.contains("Restored task 1"), "{out}");
+    assert!(out.contains("Restored task"), "{out}");
+    let out = run_ok(&url, &["list"]);
+    assert!(out.contains("Recurring task"), "{out}");
 
     let out = run_ok(&url, &["rc.confirmation=off", "2", "purge"]);
     assert!(out.contains("Purged task 2"), "{out}");
@@ -201,7 +208,7 @@ async fn cli_phase4_and_phase6_commands() {
     assert!(out.contains("Other task"), "{out}");
 
     let out = run_ok(&url, &["stats"]);
-    assert!(out.contains("Total: 2"), "{out}");
+    assert!(out.contains("Total: 3"), "{out}");
     assert!(out.contains("Pending: 2"), "{out}");
     let out = run_ok(&url, &["summary"]);
     assert!(out.contains("Project:"), "{out}");

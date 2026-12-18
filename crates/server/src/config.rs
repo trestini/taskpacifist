@@ -12,6 +12,10 @@ pub fn default_config() -> BTreeMap<String, String> {
         ("timezone", ""),
         ("defaultwidth", "80"),
         ("search.caseSensitive", "off"),
+        ("recurrence", "1"),
+        ("recurrence.limit", "1"),
+        ("recurrence.confirmation", "prompt"),
+        ("gc", "1"),
         ("report.list.description", "Most recent tasks."),
         ("report.list.filter", "status:pending"),
         ("report.list.sort", "start-,due+,project+"),
@@ -135,6 +139,39 @@ pub fn urgency_config(values: &BTreeMap<String, String>) -> UrgencyConfig {
         }
     }
     config
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecurrenceSettings {
+    pub enabled: bool,
+    pub gc: bool,
+    pub limit: i64,
+    pub confirmation: bool,
+}
+
+pub fn parse_config_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "y"
+    )
+}
+
+pub fn recurrence_settings(values: &BTreeMap<String, String>) -> RecurrenceSettings {
+    let get = |key: &str| values.get(key).map(String::as_str);
+    let enabled = get("recurrence").map(parse_config_bool).unwrap_or(true);
+    let gc = get("gc").map(parse_config_bool).unwrap_or(true);
+    let limit = get("recurrence.limit")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(1);
+    let confirmation = get("recurrence.confirmation")
+        .map(parse_config_bool)
+        .unwrap_or(false);
+    RecurrenceSettings {
+        enabled,
+        gc,
+        limit,
+        confirmation,
+    }
 }
 
 pub fn parse_rc_overrides(pairs: &[(String, String)]) -> Vec<(String, String)> {

@@ -200,13 +200,18 @@ struct Normalized {
     tags: Vec<String>,
     annotations: Vec<String>,
     depends: Vec<String>,
+    recur: Option<String>,
+    rtype: Option<String>,
+    mask: Option<String>,
+    imask: Option<i64>,
+    parent: Option<String>,
     urgency: f64,
 }
 
 impl Normalized {
     fn sort_key(&self) -> String {
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.description,
             self.status,
             self.project,
@@ -217,7 +222,12 @@ impl Normalized {
             self.until,
             self.tags,
             self.annotations,
-            self.depends
+            self.depends,
+            self.recur,
+            self.rtype,
+            self.mask,
+            self.imask,
+            self.parent
         )
     }
 }
@@ -265,6 +275,12 @@ fn normalize(tasks: &[Value]) -> Vec<Normalized> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let parent = string_field(task, "parent").map(|uuid| {
+                descriptions
+                    .get(&uuid)
+                    .cloned()
+                    .unwrap_or_else(|| "<external parent>".to_string())
+            });
             Normalized {
                 description: string_field(task, "description").unwrap_or_default(),
                 status: string_field(task, "status").unwrap_or_default(),
@@ -277,6 +293,11 @@ fn normalize(tasks: &[Value]) -> Vec<Normalized> {
                 tags,
                 annotations,
                 depends,
+                recur: string_field(task, "recur"),
+                rtype: string_field(task, "rtype"),
+                mask: string_field(task, "mask"),
+                imask: task.get("imask").and_then(|v| v.as_i64()),
+                parent,
                 urgency: task.get("urgency").and_then(|v| v.as_f64()).unwrap_or(0.0),
             }
         })
@@ -478,6 +499,162 @@ async fn golden_urgency_configuration_and_inheritance_match_taskwarrior() {
         let ours = golden.our_export(case);
         assert_exports_match(&real, &ours, &format!("urgency overrides {case:?}"));
     }
+}
+
+fn pending_uuid_for_imask(tasks: &[Value], imask: i64) -> String {
+    tasks
+        .iter()
+        .find(|t| {
+            t.get("status").and_then(|v| v.as_str()) == Some("pending")
+                && t.get("imask").and_then(|v| v.as_i64()) == Some(imask)
+        })
+        .and_then(|t| string_field(t, "uuid"))
+        .unwrap_or_else(|| panic!("no pending task with imask {imask} in {tasks:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_recurrence_templates_masks_and_completion_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-recurrence").await else {
+        return;
+    };
+    golden.both_add(&[
+        "Water plants",
+        "recur:daily",
+        "due:yesterday",
+        "project:Home",
+        "+garden",
+        "priority:M",
+    ]);
+
+    let real = golden.real_export(&[]);
+    let ours = golden.our_export(&[]);
+    assert_exports_match(&real, &ours, "recurrence after add");
+
+    let real_child = pending_uuid_for_imask(&real, 0);
+    let our_child = pending_uuid_for_imask(&ours, 0);
+    let out = golden.real(&[&format!("uuid:{real_child}"), "done"]);
+    assert!(
+        out.status.success(),
+        "real complete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = golden.ours(&[&format!("uuid:{our_child}"), "done"]);
+    assert!(
+        out.status.success(),
+        "our complete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let real = golden.real_export(&[]);
+    let ours = golden.our_export(&[]);
+    assert_exports_match(&real, &ours, "recurrence after completing child 0");
+
+    let real_child = pending_uuid_for_imask(&real, 1);
+    let our_child = pending_uuid_for_imask(&ours, 1);
+    let out = golden.real(&[&format!("uuid:{real_child}"), "delete"]);
+    assert!(
+        out.status.success(),
+        "real delete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = golden.ours(&[&format!("uuid:{our_child}"), "delete"]);
+    assert!(
+        out.status.success(),
+        "our delete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let real = golden.real_export(&[]);
+    let ours = golden.our_export(&[]);
+    assert_exports_match(&real, &ours, "recurrence after deleting child 1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_recurrence_variants_until_and_duplicates_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-recurrence-variants").await else {
+        return;
+    };
+    golden.both_add(&[
+        "Wait series",
+        "recur:daily",
+        "due:2026-12-20",
+        "scheduled:2026-12-19",
+        "wait:2026-12-25",
+    ]);
+    golden.both_add(&[
+        "Month end",
+        "recur:monthly",
+        "due:2026-01-31",
+        "until:2026-04-30",
+    ]);
+    golden.both_add(&[
+        "Old until",
+        "recur:daily",
+        "due:2026-12-10",
+        "until:2026-12-12",
+    ]);
+    golden.both_add(&["Limit series", "recur:daily", "due:tomorrow"]);
+
+    let check = |label: &str, filters: &[&str]| {
+        let real = golden.real_export(filters);
+        let ours = golden.our_export(filters);
+        assert_exports_match(&real, &ours, label);
+        (real, ours)
+    };
+
+    let (real, ours) = check("variants first export", &[]);
+    let (_, _) = check("variants second export", &[]);
+    let (real_limited, ours_limited) = check(
+        "variants with recurrence limit 2",
+        &["rc.recurrence.limit=2"],
+    );
+
+    // Duplicate a pending recurring child and a recurring template.
+    let real_child = pending_uuid_for_imask(&real, 0);
+    let our_child = pending_uuid_for_imask(&ours, 0);
+    for (engine, uuid) in [("real", &real_child), ("our", &our_child)] {
+        let output = if engine == "real" {
+            golden.real(&[&format!("uuid:{uuid}"), "duplicate"])
+        } else {
+            golden.ours(&[&format!("uuid:{uuid}"), "duplicate"])
+        };
+        assert!(
+            output.status.success(),
+            "{engine} duplicate child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    check("after duplicate child", &[]);
+
+    let find_template = |tasks: &[Value], description: &str| {
+        tasks
+            .iter()
+            .find(|t| {
+                t.get("status").and_then(|v| v.as_str()) == Some("recurring")
+                    && string_field(t, "description").as_deref() == Some(description)
+            })
+            .and_then(|t| string_field(t, "uuid"))
+            .unwrap_or_else(|| panic!("template {description} not found"))
+    };
+    let real_template = find_template(&real, "Limit series");
+    let our_template = find_template(&ours, "Limit series");
+    for (engine, uuid) in [("real", &real_template), ("our", &our_template)] {
+        let output = if engine == "real" {
+            golden.real(&[&format!("uuid:{uuid}"), "duplicate"])
+        } else {
+            golden.ours(&[&format!("uuid:{uuid}"), "duplicate"])
+        };
+        assert!(
+            output.status.success(),
+            "{engine} duplicate template failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    check("after duplicate template", &[]);
+
+    // Filter views over recurrence templates and children.
+    check("filter template", &["+TEMPLATE"]);
+    check("filter child", &["+CHILD"]);
+    check("filter pending", &["status:pending"]);
+    let _ = (real_limited, ours_limited);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

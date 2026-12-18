@@ -50,6 +50,8 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub imask: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub tags: Vec<String>,
     pub annotations: Vec<Annotation>,
@@ -83,6 +85,7 @@ impl Task {
             recur: task.recur.clone(),
             rtype: task.rtype.clone(),
             mask: task.mask.clone(),
+            imask: task.imask,
             parent: task.parent.map(|u| u.to_string()),
             tags: task.tags.clone(),
             annotations: task

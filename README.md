@@ -120,14 +120,18 @@ Urgency reads the standard Taskwarrior configuration keys (`urgency.*.coefficien
 `urgency.user.tag.*`, `urgency.user.keyword.*`) from server config and per-request
 `rc.` overrides.
 
-Recurring tasks spawn their next pending instance when completed (respecting
-`until` and periodic vs chained base dates). Expired `wait` timestamps are
-materialized as pending on reads. Mutating requests accept `Idempotency-Key`;
-successful responses are replayed with `Idempotent-Replayed: true`, and reusing
-a key with a different request returns 422.
+Recurrence follows Taskwarrior 3's template model: adding a task with `recur`
+and `due` creates a `recurring` template, and queries materialize child
+instances with `parent`, `rtype` and `imask`, updating the template's `mask`
+(`-` pending, `+` completed, `X` deleted, `W` waiting). Materialization respects
+`recurrence`/`recurrence.limit`, `gc`, `until`, and periodic vs chained
+semantics; calendar months clamp to the last valid day. Expired `wait`
+timestamps are materialized as pending on reads. Mutating requests accept
+`Idempotency-Key`; successful responses are replayed with
+`Idempotent-Replayed: true`, and reusing a key with a different request
+returns 422.
 
-Not yet implemented: Taskwarrior hooks, aliases, `exec`/`calc`, recurrence
-template/mask parity (monthly periods use 30-day approximations), offline sync,
+Not yet implemented: Taskwarrior hooks, aliases, `exec`/`calc`, offline sync,
 and advanced terminal formatting.
 
 Intentional differences from Taskwarrior 3:
@@ -135,11 +139,11 @@ Intentional differences from Taskwarrior 3:
   still exported with id 0.
 
 Known compatibility differences from Taskwarrior 3:
-- Recurring tasks are materialized directly on completion instead of using a
-  separate recurring template plus child instances with `mask`/`imask`.
 - Filter case sensitivity follows Taskwarrior 3's default (case-sensitive text
   matching, case-insensitive status matching); the `search.caseSensitive`
   config key is not yet honored.
+- Chained recurrence accepts `rtype:chained` and advances from the terminal
+  child's end date; Taskwarrior 3.6 rejects `rtype:chained` input.
 
 ## Tests
 
@@ -150,5 +154,7 @@ cargo test --workspace
 `crates/cli/tests/golden.rs` contains golden compatibility tests that run both
 Taskpacifist and the real `task` 3.x binary in isolated environments and compare
 normalized exports, filters, counts, date expressions, modifications,
-annotations, dependencies, start/stop, duplicate, complete, delete and undo.
+annotations, dependencies, recurrence templates/masks/until/duplicates,
+configurable urgency and inheritance, start/stop, duplicate, complete, delete
+and undo.
 If a Taskwarrior 3.x binary is not on `PATH`, those tests are skipped.

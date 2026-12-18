@@ -12,8 +12,8 @@ use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
-    ReportDef, apply_overrides, get_report, load_effective_config, report_names, report_to_api,
-    urgency_config,
+    ReportDef, apply_overrides, get_report, load_effective_config, recurrence_settings,
+    report_names, report_to_api, urgency_config,
 };
 use crate::error::ApiError;
 use crate::state::{AppState, config_timezone};
@@ -118,6 +118,11 @@ async fn resolve_tasks(
     };
 
     let mut all_tasks = crate::db::load_tasks(conn, profile).await?;
+    let recurrence = recurrence_settings(&snapshot.values);
+    if recurrence.enabled && recurrence.gc {
+        crate::db::refresh_recurrence(conn, profile, &mut all_tasks, &ctx, recurrence.limit)
+            .await?;
+    }
     taskpacifist_core::refresh_waiting(&mut all_tasks, ctx.now);
     let urgency_config = urgency_config(&snapshot.values);
     let computed = compute_all_with_config(&all_tasks, &ctx, &urgency_config);
@@ -301,6 +306,9 @@ pub fn to_export_task(task: &Task, computed: &Computed) -> TaskExport {
     insert_opt(&mut fields, "recur", task.recur.clone());
     insert_opt(&mut fields, "rtype", task.rtype.clone());
     insert_opt(&mut fields, "mask", task.mask.clone());
+    if let Some(imask) = task.imask {
+        fields.insert("imask".into(), Value::Number(imask.into()));
+    }
     insert_opt(&mut fields, "parent", task.parent.map(|u| u.to_string()));
     if !task.tags.is_empty() {
         fields.insert(

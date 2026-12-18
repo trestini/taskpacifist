@@ -478,7 +478,7 @@ async fn bearer_auth_and_profiles_are_isolated() {
 }
 
 #[tokio::test]
-async fn recurrence_spawns_next_instance_and_undo_reverts_it() {
+async fn recurrence_templates_children_masks_and_undo() {
     let app = test_app().await;
     let (status, _, body) = send(
         &app,
@@ -494,30 +494,98 @@ async fn recurrence_spawns_next_instance_and_undo_reverts_it() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let original = json_body(&body);
-    let uuid = original["uuid"].as_str().unwrap().to_string();
+    let template = json_body(&body);
+    assert_eq!(template["status"], "recurring");
+    assert_eq!(template["rtype"], "periodic");
+    let template_uuid = template["uuid"].as_str().unwrap().to_string();
 
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/1/complete", None, &[]).await;
+    // Querying materializes the due instance with imask 0 and updates the mask.
+    let (status, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": "+CHILD", "sort": "id+"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tasks = json_body(&body)["tasks"].as_array().unwrap().clone();
+    assert_eq!(tasks.len(), 1);
+    let child = &tasks[0];
+    assert_eq!(child["status"], "pending");
+    assert_eq!(child["parent"], template_uuid);
+    assert_eq!(child["recur"], "daily");
+    assert_eq!(child["rtype"], "periodic");
+    assert_eq!(child["imask"], 0);
+    let child_uuid = child["uuid"].as_str().unwrap().to_string();
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        &format!("/v1/tasks/{template_uuid}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["mask"], "-");
+
+    // Templates cannot be completed directly.
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{template_uuid}/complete"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{child_uuid}/complete"),
+        None,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let result = json_body(&body);
     assert_eq!(result["task"]["status"], "completed");
-    let created = result["created"].as_array().unwrap();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0]["status"], "pending");
-    assert_eq!(created[0]["parent"], uuid);
-    assert_eq!(created[0]["recur"], "daily");
-    assert!(created[0]["due"].is_string());
-    let next_uuid = created[0]["uuid"].as_str().unwrap().to_string();
+    assert!(
+        result
+            .get("created")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    );
+
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        &format!("/v1/tasks/{template_uuid}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["mask"], "+");
 
     let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(json_body(&body)["reverted"]["command"], "complete");
 
-    let (status, _, body) = send(&app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    let (status, _, body) = send(&app, "GET", &format!("/v1/tasks/{child_uuid}"), None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["status"], "pending");
-    let (status, _, _) = send(&app, "GET", &format!("/v1/tasks/{next_uuid}"), None, &[]).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        &format!("/v1/tasks/{template_uuid}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["mask"], "-");
 }
 
 #[tokio::test]

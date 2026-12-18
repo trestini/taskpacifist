@@ -10,6 +10,9 @@ pub use filter::{AttributeOperator, FilterExpression, LogicOp, eval_filter, pars
 pub use model::{
     Annotation, Computed, Task, TaskStatus, compute_all, compute_all_with_config, refresh_waiting,
 };
-pub use recur::{next_recurrence_due, parse_recur_period, spawn_recurrence};
+pub use recur::{
+    RecurrenceRefresh, build_recurrence_child, generate_due_dates, next_recurrence_date,
+    parse_recur_period, plan_recurrence, update_recurrence_mask,
+};
 pub use sort::{SortField, parse_sort, sort_tasks};
 pub use urgency::UrgencyConfig;

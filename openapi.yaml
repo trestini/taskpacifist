@@ -12,8 +12,8 @@ info:
     - The server is authoritative. It owns ids, timestamps, urgency, virtual
       tags, recurrence materialization, waiting transitions and undo history.
     - Task identifiers in URLs may be a UUID, an unambiguous UUID prefix, or the
-      server-assigned numeric id. Numeric ids are display handles and may be
-      recycled after purge; UUIDs are the stable identity.
+      server-assigned numeric id. Numeric ids are stable display handles that
+      are never recycled or renumbered; UUIDs are the durable identity.
     - Dates in responses are RFC 3339 UTC. Date inputs accept RFC 3339, the
       Taskwarrior compact format (YYYYMMDDTHHMMSSZ), or Taskwarrior natural
       language expressions (for example "tomorrow", "eow", "2w"). Expressions
@@ -477,7 +477,7 @@ paths:
       tags: [Tasks, Actions]
       operationId: completeTask
       summary: Complete a task
-      description: Equivalent to `task <id> done`. Sets status to completed and end timestamp. Completing a recurring task may spawn the next instance, returned in `created`.
+      description: Equivalent to `task <id> done`. Sets status to completed and end timestamp. Recurring templates cannot be completed directly; completing a recurring child updates the template mask. New instances are materialized when recurring queries run.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
         - $ref: '#/components/parameters/IfMatchOptional'
@@ -1364,10 +1364,14 @@ components:
           enum: [periodic, chained]
         mask:
           type: string
-          description: Recurrence completion mask for recurring parent tasks.
+          description: Recurrence completion mask on recurring templates (`-` pending, `+` completed, `X` deleted, `W` waiting).
+        imask:
+          type: integer
+          description: Index of this child instance in its recurrence template's mask.
         parent:
           type: string
           format: uuid
+          description: UUID of the recurring template for child instances.
         tags:
           type: array
           uniqueItems: true
@@ -1724,7 +1728,7 @@ components:
           $ref: '#/components/schemas/Task'
         created:
           type: array
-          description: Tasks created as a side effect, such as the next recurring instance.
+          description: Tasks created as a side effect of the mutation.
           items:
             $ref: '#/components/schemas/Task'
 
@@ -1772,7 +1776,7 @@ components:
             $ref: '#/components/schemas/Task'
         created:
           type: array
-          description: Tasks created as a side effect (recurrence, duplicate).
+          description: Tasks created as a side effect (duplicate, import).
           items:
             $ref: '#/components/schemas/Task'
         errors:
@@ -1833,6 +1837,8 @@ components:
           enum: [periodic, chained]
         mask:
           type: string
+        imask:
+          type: integer
         parent:
           type: string
         tags:
@@ -1902,6 +1908,9 @@ components:
           type: string
         mask:
           type: string
+        imask:
+          type: integer
+          description: Recurrence instance index; exported as a JSON number.
         parent:
           type: string
         tags:

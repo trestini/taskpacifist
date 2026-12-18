@@ -387,6 +387,12 @@ impl Hooks {
             for line in &output.stderr_lines {
                 push_feedback(line.clone());
             }
+            if !output.json_lines.is_empty() {
+                return Err(HookFailure::single(format!(
+                    "Hook Error: Expected 0 JSON task(s), found {}, in hook script: {name}",
+                    output.json_lines.len()
+                )));
+            }
             if !output.success {
                 let errors = if output.feedback_lines.is_empty() {
                     vec![format!(
@@ -396,12 +402,6 @@ impl Hooks {
                     output.feedback_lines.clone()
                 };
                 return Err(HookFailure { errors });
-            }
-            if !output.json_lines.is_empty() {
-                return Err(HookFailure::single(format!(
-                    "Hook Error: Expected 0 JSON task(s), found {}, in hook script: {name}",
-                    output.json_lines.len()
-                )));
             }
             for line in &output.feedback_lines {
                 push_feedback(line.clone());
@@ -563,22 +563,26 @@ fn validate_task_json_line(
 ) -> Result<(), HookFailure> {
     let value: Value = serde_json::from_str(line)
         .map_err(|_| HookFailure::single(format!("Hook Error: JSON syntax error in: {line}")))?;
-    let obj = value.as_object().ok_or_else(|| {
-        HookFailure::single(format!(
-            "Hook Error: JSON Object '{line}' expected from hook script: {script_name}"
-        ))
-    })?;
+    let Some(obj) = value.as_object() else {
+        return Err(HookFailure::single(format!(
+            "Hook Error: JSON Object '{{...}}' expected from hook script: {script_name}\nHook Error: JSON failed to parse: {line}"
+        )));
+    };
     if !obj.contains_key("description") {
         return Err(HookFailure::single(format!(
-            "Hook Error: JSON Object missing 'description' attribute from hook script: {script_name}"
+            "Hook Error: JSON Object missing 'description' attribute from hook script: {script_name}\nHook Error: JSON failed to parse: {line}"
         )));
     }
-    let uuid_value = obj.get("uuid").ok_or_else(|| {
-        HookFailure::single(format!(
-            "Hook Error: JSON Object missing 'uuid' attribute from hook script: {script_name}"
-        ))
-    })?;
-    let raw_uuid = uuid_value.as_str().unwrap_or("");
+    let Some(uuid_value) = obj.get("uuid") else {
+        return Err(HookFailure::single(format!(
+            "Hook Error: JSON Object missing 'uuid' attribute from hook script: {script_name}\nHook Error: JSON failed to parse: {line}"
+        )));
+    };
+    let Value::String(raw_uuid) = uuid_value else {
+        return Err(HookFailure::single(format!(
+            "Hook Error: JSON must be for the same task: {expected_uuid}, in hook script: {script_name}"
+        )));
+    };
     let parsed = Uuid::parse_str(raw_uuid).ok();
     if parsed != Some(expected_uuid) {
         return Err(HookFailure::single(format!(

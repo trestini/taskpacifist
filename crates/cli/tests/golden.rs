@@ -1626,3 +1626,321 @@ async fn golden_nag_matches_taskwarrior() {
         String::from_utf8_lossy(&ours.stderr)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_hook_validation_errors_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-hooks-validation").await else {
+        return;
+    };
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "syntax",
+            r#"#!/usr/bin/env python3
+print("{not json}")
+"#,
+            &["Hook Error: JSON syntax error in: {not json}"],
+        ),
+        (
+            "missing description",
+            r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+del task["description"]
+print(json.dumps(task))
+"#,
+            &[
+                "Hook Error: JSON Object missing 'description' attribute from hook script: on-add.01.py",
+                "Hook Error: JSON failed to parse:",
+            ],
+        ),
+        (
+            "missing uuid",
+            r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+del task["uuid"]
+print(json.dumps(task))
+"#,
+            &[
+                "Hook Error: JSON Object missing 'uuid' attribute from hook script: on-add.01.py",
+                "Hook Error: JSON failed to parse:",
+            ],
+        ),
+        (
+            "non-string uuid",
+            r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+task["uuid"] = 123
+print(json.dumps(task))
+"#,
+            &["Hook Error: JSON must be for the same task:"],
+        ),
+        (
+            "wrong uuid",
+            r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+task["uuid"] = "11111111-1111-1111-1111-111111111111"
+print(json.dumps(task))
+"#,
+            &[
+                "Hook Error: JSON must be for the same task:",
+                "!= 11111111-1111-1111-1111-111111111111, in hook script: on-add.01.py",
+            ],
+        ),
+        (
+            "no json",
+            r#"#!/usr/bin/env python3
+print("only feedback")
+"#,
+            &["Hook Error: Expected 1 JSON task(s), found 0, in hook script: on-add.01.py"],
+        ),
+        (
+            "two json",
+            r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+print(json.dumps(task))
+print(json.dumps(task))
+"#,
+            &["Hook Error: Expected 1 JSON task(s), found 2, in hook script: on-add.01.py"],
+        ),
+    ];
+    for (index, (name, body, expected)) in cases.iter().enumerate() {
+        golden.add_hook("on-add.01.py", body);
+        let description = format!("Rejected {name}");
+        let real = golden.real(&["add", &description]);
+        let ours = golden.ours(&["add", &description]);
+        assert_eq!(
+            real.status.code(),
+            Some(4),
+            "real {name} status: stdout={} stderr={}",
+            String::from_utf8_lossy(&real.stdout),
+            String::from_utf8_lossy(&real.stderr)
+        );
+        assert_eq!(
+            ours.status.code(),
+            Some(4),
+            "ours {name} status: stdout={} stderr={}",
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        let real_stderr = String::from_utf8_lossy(&real.stderr);
+        let our_stderr = String::from_utf8_lossy(&ours.stderr);
+        for needle in *expected {
+            assert!(
+                real_stderr.contains(needle),
+                "real {name} (case {index}) missing {needle:?}: {real_stderr}"
+            );
+            assert!(
+                our_stderr.contains(needle),
+                "ours {name} (case {index}) missing {needle:?}: {our_stderr}"
+            );
+        }
+        if *name == "non-string uuid" {
+            assert!(
+                !real_stderr.contains(" != "),
+                "real SAME1 should not include !=: {real_stderr}"
+            );
+            assert!(
+                !our_stderr.contains(" != "),
+                "ours SAME1 should not include !=: {our_stderr}"
+            );
+        }
+    }
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "rejected hook adds",
+    );
+
+    std::fs::remove_file(golden.hooks_dir.join("on-add.01.py")).unwrap();
+    golden.add_hook(
+        "on-launch.01.py",
+        r#"#!/usr/bin/env python3
+print('{"description":"not allowed"}')
+"#,
+    );
+    let real = golden.real(&["list"]);
+    let ours = golden.ours(&["list"]);
+    assert_eq!(real.status.code(), Some(4));
+    assert_eq!(ours.status.code(), Some(4));
+    for (label, output) in [("real", &real), ("ours", &ours)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "Hook Error: Expected 0 JSON task(s), found 1, in hook script: on-launch.01.py"
+            ),
+            "{label}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_chained_hooks_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-hooks-chain").await else {
+        return;
+    };
+    golden.add_hook(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+task["description"] = task["description"] + " [one]"
+task.setdefault("tags", []).append("one")
+print("feedback one")
+print(json.dumps(task))
+"#,
+    );
+    golden.add_hook(
+        "on-add.02.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+if not task["description"].endswith("[one]") or "one" not in task.get("tags", []):
+    print("chaining failed for on-add.02.py")
+    sys.exit(1)
+task["description"] = task["description"] + " [two]"
+task.setdefault("tags", []).append("two")
+print("feedback two")
+print(json.dumps(task))
+"#,
+    );
+    golden.add_hook(
+        "on-modify.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+modified = json.loads(lines[1])
+modified["description"] = modified["description"] + " [m1]"
+modified.setdefault("tags", []).append("m1")
+print("modify feedback one")
+print(json.dumps(modified))
+"#,
+    );
+    golden.add_hook(
+        "on-modify.02.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+modified = json.loads(lines[1])
+if "m1" not in modified.get("tags", []) or not modified["description"].endswith("[m1]"):
+    print("chaining failed for on-modify.02.py")
+    sys.exit(1)
+modified.setdefault("tags", []).append("m2")
+print(json.dumps(modified))
+"#,
+    );
+    let real = golden.real_verbose(&["add", "Chained", "task"]);
+    let ours = golden.ours(&["add", "Chained", "task"]);
+    assert!(
+        real.status.success(),
+        "real add failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "ours add failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    for (label, output) in [("real", &real), ("ours", &ours)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in ["feedback one", "feedback two"] {
+            assert!(
+                stderr.contains(expected),
+                "{label} missing {expected}: {stderr}"
+            );
+        }
+    }
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "chained add",
+    );
+
+    let real = golden.real_verbose(&["1", "modify", "priority:H"]);
+    let ours = golden.ours(&["1", "modify", "priority:H"]);
+    assert!(
+        real.status.success(),
+        "real modify failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        ours.status.success(),
+        "ours modify failed: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    for (label, output) in [("real", &real), ("ours", &ours)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("modify feedback one"),
+            "{label} missing modify feedback: {stderr}"
+        );
+    }
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "chained modify",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_cli_error_messages_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-errors").await else {
+        return;
+    };
+    golden.both_add(&["Task"]);
+
+    let normalize_stderr = |raw: &str| -> Vec<String> {
+        raw.lines()
+            .map(str::trim_end)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.starts_with("TASKRC override:")
+                    && !line.starts_with("Configuration override")
+                    && !line.starts_with("Recently upgraded")
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let cases: &[&[&str]] = &[
+        &["add"],
+        &["add", "Bad", "priority:Z"],
+        &["add", "Bad", "due:notadate"],
+        &["99", "done"],
+        &["1", "annotate"],
+        &["annotate", "note"],
+        &["modify"],
+        &["1", "modify", "priority:Q"],
+        &["1", "modify"],
+        &["99", "modify"],
+        &["delete", "no-match"],
+    ];
+    for args in cases {
+        let real = golden.real_verbose(args);
+        let ours = golden.ours(args);
+        assert_eq!(
+            ours.status.code(),
+            real.status.code(),
+            "exit code mismatch for {args:?}: real stdout={} stderr={} ours stdout={} stderr={}",
+            String::from_utf8_lossy(&real.stdout),
+            String::from_utf8_lossy(&real.stderr),
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&real.stdout),
+            "stdout mismatch for {args:?}"
+        );
+        let real_stderr = normalize_stderr(&String::from_utf8_lossy(&real.stderr));
+        let our_stderr = normalize_stderr(&String::from_utf8_lossy(&ours.stderr));
+        assert_eq!(our_stderr, real_stderr, "stderr mismatch for {args:?}");
+    }
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "state after rejected commands",
+    );
+}

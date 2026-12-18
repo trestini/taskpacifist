@@ -44,7 +44,7 @@ async fn run(args: Vec<String>) -> Result<(), taskpacifist_cli::CliError> {
         .ok()
         .map(|(config, _)| config.values);
     let parsed =
-        parse_args_with_config(args, config.as_ref()).map_err(taskpacifist_cli::CliError::new)?;
+        parse_args_with_config(args, config.as_ref()).map_err(taskpacifist_cli::CliError::usage)?;
     let hooks_enabled = config
         .as_ref()
         .map(|values| {

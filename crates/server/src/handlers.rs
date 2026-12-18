@@ -727,7 +727,7 @@ fn validate_priority(priority: &str) -> Result<(), ApiError> {
         Err(ApiError::validation_field(
             "priority",
             "invalid_priority",
-            "priority must be H, M or L",
+            format!("The 'priority' attribute does not allow a value of '{priority}'."),
         ))
     }
 }

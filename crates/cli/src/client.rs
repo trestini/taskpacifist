@@ -79,6 +79,23 @@ fn api_error(status: reqwest::StatusCode, body: &[u8]) -> CliError {
     if code == Some("hook_error") {
         return CliError::hook(detail.to_string());
     }
+    if code == Some("validation_failed") {
+        let lines: Vec<String> = value
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .map(|errors| {
+                errors
+                    .iter()
+                    .filter_map(|error| error.get("detail").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !lines.is_empty() {
+            return CliError::usage(lines.join("\n"));
+        }
+        return CliError::usage(detail.to_string());
+    }
     let mut message = format!("{}: {}", status.as_u16(), detail);
     if let Some(code) = code {
         message.push_str(&format!(" [{code}]"));

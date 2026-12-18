@@ -18,7 +18,15 @@ impl CliError {
         Self {
             message: message.into(),
             exit_code: 1,
-            raw: false,
+            raw: true,
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 2,
+            raw: true,
         }
     }
 

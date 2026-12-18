@@ -306,7 +306,7 @@ fn task_spec_payload(spec: &TaskSpec) -> Result<Map<String, Value>, CliError> {
         }
     }
     if description.trim().is_empty() {
-        return Err(CliError::new("a description is required"));
+        return Err(CliError::usage("Additional text must be provided."));
     }
     let mut body = Map::new();
     body.insert("description".into(), Value::String(description));
@@ -470,7 +470,7 @@ async fn resolve_tasks(
 ) -> Result<Vec<Task>, CliError> {
     let filter = translate_filter_tokens(filter_tokens);
     if filter.is_empty() {
-        return Err(CliError::new("a task filter is required"));
+        return Err(CliError::usage("Command prevented from running."));
     }
     let mut tasks = Vec::new();
     let mut cursor: Option<String> = None;
@@ -493,12 +493,12 @@ async fn resolve_tasks(
         }
     }
     if tasks.is_empty() {
-        return Err(CliError::new("No matching tasks."));
+        return Err(CliError::new("No tasks specified."));
     }
     Ok(tasks)
 }
 
-fn modification_value(parsed: &ParsedArgs) -> Result<Value, CliError> {
+fn modification_value(parsed: &ParsedArgs) -> Result<Option<Value>, CliError> {
     let spec = parse_task_spec(&parsed.command_args);
     let mut modification = Map::new();
     let mut set = Map::new();
@@ -550,9 +550,9 @@ fn modification_value(parsed: &ParsedArgs) -> Result<Value, CliError> {
         modification.insert("removeDepends".into(), json!(spec.depends_remove));
     }
     if modification.is_empty() {
-        return Err(CliError::new("no modifications specified"));
+        return Ok(None);
     }
-    Ok(Value::Object(modification))
+    Ok(Some(Value::Object(modification)))
 }
 
 async fn modify(
@@ -562,6 +562,10 @@ async fn modify(
 ) -> Result<(), CliError> {
     let modification = modification_value(parsed)?;
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
+    let Some(modification) = modification else {
+        println!("Modified 0 tasks.");
+        return Ok(());
+    };
     let mode = recurrence_mode(client, rc).await?;
     let active_parents = if mode == RecurrenceMode::Prompt {
         active_child_parents(client, rc, &tasks).await?
@@ -696,7 +700,7 @@ async fn annotate(
 ) -> Result<(), CliError> {
     let text = parsed.command_args.join(" ");
     if text.trim().is_empty() {
-        return Err(CliError::new("annotation text is required"));
+        return Err(CliError::usage("Additional text must be provided."));
     }
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
     let mode = recurrence_mode(client, rc).await?;

@@ -231,6 +231,9 @@ hook session. Sessions are pruned on launch/exit by age and by the
 - Hooks, recurrence masks/templates, urgency configuration/inheritance,
   filters, reports, contexts, aliases, undo, log/append/prepend/purge and
   import/export follow Taskwarrior 3 behavior as covered by golden tests.
+  Hook output validation errors, chained hook propagation and empty selection
+  errors mirror Taskwarrior; validation errors exit with code 2 and hook
+  failures with code 4.
 
 ## Production hardening
 

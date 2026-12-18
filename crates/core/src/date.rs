@@ -286,7 +286,9 @@ pub fn parse_datetime(input: &str, ctx: &TimeContext) -> Result<DateTime<Utc>, S
             .ok_or_else(|| "date out of range".to_string());
     }
 
-    Err(format!("could not parse date '{raw}'"))
+    Err(format!(
+        "'{raw}' is not a valid date in the 'Y-M-D' format."
+    ))
 }
 
 pub fn start_of_day_local(date: NaiveDate, ctx: &TimeContext) -> DateTime<Utc> {

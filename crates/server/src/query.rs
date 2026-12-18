@@ -5,15 +5,15 @@ use taskpacifist_api::{
     CountResult, ExportQuery, Filter, ReportInfo, TaskExport, TaskQuery, TaskQueryResult,
 };
 use taskpacifist_core::{
-    Computed, FilterExpression, LogicOp, Task, TimeContext, compute_all, eval_filter,
+    Computed, FilterExpression, LogicOp, Task, TimeContext, compute_all_with_config, eval_filter,
     format_compact, parse_filter, parse_sort, sort_tasks,
 };
 use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
-    ReportDef, apply_overrides, get_report, load_effective_config, parse_rc_overrides,
-    report_names, report_to_api,
+    ReportDef, apply_overrides, get_report, load_effective_config, report_names, report_to_api,
+    urgency_config,
 };
 use crate::error::ApiError;
 use crate::state::{AppState, config_timezone};
@@ -70,8 +70,7 @@ async fn resolve_tasks(
     rc_pairs: &[(String, String)],
 ) -> Result<Resolved, ApiError> {
     let mut snapshot = load_effective_config(conn, profile).await?;
-    let overrides = parse_rc_overrides(rc_pairs);
-    apply_overrides(&mut snapshot.values, &overrides);
+    apply_overrides(&mut snapshot.values, rc_pairs);
 
     let ctx = state.time_context(headers, config_timezone(&snapshot.values))?;
 
@@ -120,7 +119,8 @@ async fn resolve_tasks(
 
     let mut all_tasks = crate::db::load_tasks(conn, profile).await?;
     taskpacifist_core::refresh_waiting(&mut all_tasks, ctx.now);
-    let computed = compute_all(&all_tasks, &ctx);
+    let urgency_config = urgency_config(&snapshot.values);
+    let computed = compute_all_with_config(&all_tasks, &ctx, &urgency_config);
     let mut filtered: Vec<Task> = all_tasks
         .into_iter()
         .filter(|t| {

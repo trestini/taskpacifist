@@ -23,14 +23,14 @@ use taskpacifist_api::{
 };
 use taskpacifist_core::{
     Annotation as DomainAnnotation, Computed, Task as DomainTask, TaskStatus, TimeContext,
-    compute_all, format_utc, parse_datetime, spawn_recurrence,
+    UrgencyConfig, compute_all_with_config, format_utc, parse_datetime, spawn_recurrence,
 };
 use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
     ConfigSnapshot, apply_overrides, load_effective_config, parse_rc_overrides,
-    patch_config as patch_config_db,
+    patch_config as patch_config_db, urgency_config,
 };
 use crate::db;
 use crate::error::ApiError;
@@ -93,12 +93,48 @@ fn default_computed() -> Computed {
     }
 }
 
-fn query_pairs(raw: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
-    match raw {
-        None => Ok(Vec::new()),
-        Some(raw) => serde_urlencoded::from_str::<Vec<(String, String)>>(&raw)
-            .map_err(|e| ApiError::bad_request(format!("invalid query string: {e}"))),
+fn decode_query_component(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(ApiError::bad_request(
+                        "invalid query string: truncated escape",
+                    ));
+                }
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .map_err(|_| ApiError::bad_request("invalid query string: invalid escape"))?;
+                let byte = u8::from_str_radix(hex, 16)
+                    .map_err(|_| ApiError::bad_request("invalid query string: invalid escape"))?;
+                out.push(byte);
+                i += 3;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
     }
+    String::from_utf8(out).map_err(|_| ApiError::bad_request("invalid query string: invalid UTF-8"))
+}
+
+fn query_pairs(raw: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::new();
+    for segment in raw.split('&').filter(|s| !s.is_empty()) {
+        let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
+        pairs.push((decode_query_component(key)?, decode_query_component(value)?));
+    }
+    Ok(pairs)
 }
 
 fn param<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -238,9 +274,10 @@ async fn api_task_after_write(
     profile: &str,
     uuid: Uuid,
     ctx: &TimeContext,
+    urgency: &UrgencyConfig,
 ) -> Result<Task, ApiError> {
     let all = db::load_tasks(conn, profile).await?;
-    let computed = compute_all(&all, ctx);
+    let computed = compute_all_with_config(&all, ctx, urgency);
     let task = all
         .iter()
         .find(|t| t.uuid == uuid)
@@ -257,9 +294,10 @@ async fn api_tasks_for_uuids(
     profile: &str,
     uuids: &[Uuid],
     ctx: &TimeContext,
+    urgency: &UrgencyConfig,
 ) -> Result<Vec<Task>, ApiError> {
     let all = db::load_tasks(conn, profile).await?;
-    let computed = compute_all(&all, ctx);
+    let computed = compute_all_with_config(&all, ctx, urgency);
     let mut out = Vec::new();
     for uuid in uuids {
         if let Some(task) = all.iter().find(|t| t.uuid == *uuid) {
@@ -452,7 +490,7 @@ async fn tasks_collection(
             let request: TaskCreate = parse_json(&body)?;
             let guard = state.db.lock().await;
             let conn: &Connection = &guard;
-            let (_snapshot, ctx) =
+            let (snapshot, ctx) =
                 load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
             if request.description.trim().is_empty() {
@@ -574,7 +612,14 @@ async fn tasks_collection(
                     return Err(err);
                 }
             };
-            let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+            let api_task = api_task_after_write(
+                conn,
+                &profile,
+                task.uuid,
+                &ctx,
+                &urgency_config(&snapshot.values),
+            )
+            .await?;
             let mut response =
                 json_response(StatusCode::CREATED, &api_task, Some(&task_etag(&task)));
             if let Ok(location) = header::HeaderValue::from_str(&format!("/v1/tasks/{}", task.uuid))
@@ -598,7 +643,7 @@ async fn get_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let mut all = db::load_tasks(conn, &profile).await?;
     taskpacifist_core::refresh_waiting(&mut all, ctx.now);
     let idx = db::resolve_identifier(&all, &identifier)?;
@@ -610,7 +655,8 @@ async fn get_task(
             &[("etag", etag.as_str())],
         ));
     }
-    let computed = compute_all(&all, &ctx);
+    let urgency = urgency_config(&snapshot.values);
+    let computed = compute_all_with_config(&all, &ctx, &urgency);
     let c = computed
         .get(&target.uuid)
         .cloned()
@@ -867,7 +913,7 @@ async fn patch_task(
     }
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -896,7 +942,14 @@ async fn patch_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -915,7 +968,7 @@ async fn delete_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -951,7 +1004,14 @@ async fn delete_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -970,7 +1030,7 @@ async fn complete_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<(DomainTask, Vec<Uuid>), ApiError> = async {
@@ -1028,8 +1088,22 @@ async fn complete_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
-    let created = api_tasks_for_uuids(conn, &profile, &created_uuids, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
+    let created = api_tasks_for_uuids(
+        conn,
+        &profile,
+        &created_uuids,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     let body = TaskMutationResult {
         task: api_task,
         created,
@@ -1052,7 +1126,7 @@ async fn start_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1096,7 +1170,14 @@ async fn start_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -1115,7 +1196,7 @@ async fn stop_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -1147,7 +1228,14 @@ async fn stop_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -1571,7 +1659,7 @@ async fn import_tasks(
 
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let now_string = format_utc(ctx.now);
 
     db::begin(conn).await?;
@@ -1894,7 +1982,8 @@ async fn import_tasks(
     };
 
     let all = db::load_tasks(conn, &profile).await?;
-    let computed = compute_all(&all, &ctx);
+    let urgency = urgency_config(&snapshot.values);
+    let computed = compute_all_with_config(&all, &ctx, &urgency);
     let mut seen = HashSet::new();
     let mut tasks = Vec::new();
     for uuid in affected {
@@ -1993,7 +2082,7 @@ async fn apply_task_action(
 
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     db::begin(conn).await?;
 
     let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64), ApiError> = async {
@@ -2345,8 +2434,22 @@ async fn apply_task_action(
         return Err(err);
     }
 
-    let tasks = api_tasks_for_uuids(conn, &profile, &updated_uuids, &ctx).await?;
-    let created = api_tasks_for_uuids(conn, &profile, &created_uuids, &ctx).await?;
+    let tasks = api_tasks_for_uuids(
+        conn,
+        &profile,
+        &updated_uuids,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
+    let created = api_tasks_for_uuids(
+        conn,
+        &profile,
+        &created_uuids,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     let applied = if request.atomic {
         matched
     } else {
@@ -2380,7 +2483,7 @@ async fn duplicate_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let now_string = format_utc(ctx.now);
 
     db::begin(conn).await?;
@@ -2430,7 +2533,14 @@ async fn duplicate_task(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, copy.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        copy.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     let mut response = json_response(StatusCode::CREATED, &api_task, Some(&task_etag(&copy)));
     if let Ok(location) = header::HeaderValue::from_str(&format!("/v1/tasks/{}", copy.uuid)) {
         response.headers_mut().insert(header::LOCATION, location);
@@ -2495,7 +2605,7 @@ async fn add_annotation(
     }
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let entry = match input.entry.as_deref() {
         Some(raw) => format_utc(
             parse_datetime(raw, &ctx)
@@ -2533,7 +2643,14 @@ async fn add_annotation(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::CREATED,
         &api_task,
@@ -2552,7 +2669,7 @@ async fn remove_annotation(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
@@ -2583,7 +2700,14 @@ async fn remove_annotation(
             return Err(err);
         }
     };
-    let api_task = api_task_after_write(conn, &profile, task.uuid, &ctx).await?;
+    let api_task = api_task_after_write(
+        conn,
+        &profile,
+        task.uuid,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &api_task,
@@ -2641,7 +2765,7 @@ async fn perform_undo(
     };
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &[]).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &[]).await?;
 
     db::begin(conn).await?;
     let result: Result<(Operation, Vec<Uuid>), ApiError> = async {
@@ -2673,7 +2797,14 @@ async fn perform_undo(
             return Err(err);
         }
     };
-    let tasks = api_tasks_for_uuids(conn, &profile, &restored, &ctx).await?;
+    let tasks = api_tasks_for_uuids(
+        conn,
+        &profile,
+        &restored,
+        &ctx,
+        &urgency_config(&snapshot.values),
+    )
+    .await?;
     Ok(json_response(
         StatusCode::OK,
         &UndoResult {
@@ -2692,10 +2823,11 @@ async fn get_stats(
     let profile = state.authenticate(&headers)?;
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &[]).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &[]).await?;
     let mut all = db::load_tasks(conn, &profile).await?;
     taskpacifist_core::refresh_waiting(&mut all, ctx.now);
-    let computed = compute_all(&all, &ctx);
+    let urgency = urgency_config(&snapshot.values);
+    let computed = compute_all_with_config(&all, &ctx, &urgency);
     let today = ctx.local_now().date_naive();
     let week_ago = ctx.now - chrono::Duration::days(7);
 

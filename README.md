@@ -115,21 +115,26 @@ request overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
 - `GET /v1/projects`, `GET /v1/tags`, `GET /v1/reports`
 - `GET/PUT/DELETE /v1/contexts`, `GET/PUT /v1/contexts/active`
 
+Urgency reads the standard Taskwarrior configuration keys (`urgency.*.coefficient`,
+`urgency.age.max`, `urgency.inherit`, `urgency.uda.*`, `urgency.user.project.*`,
+`urgency.user.tag.*`, `urgency.user.keyword.*`) from server config and per-request
+`rc.` overrides.
+
 Recurring tasks spawn their next pending instance when completed (respecting
 `until` and periodic vs chained base dates). Expired `wait` timestamps are
 materialized as pending on reads. Mutating requests accept `Idempotency-Key`;
 successful responses are replayed with `Idempotent-Replayed: true`, and reusing
 a key with a different request returns 422.
 
-Not yet implemented: Taskwarrior hooks, aliases and configurable urgency
-coefficients, `exec`/`calc`, recurrence template/mask parity (monthly periods
-use 30-day approximations), offline sync, and advanced terminal formatting.
+Not yet implemented: Taskwarrior hooks, aliases, `exec`/`calc`, recurrence
+template/mask parity (monthly periods use 30-day approximations), offline sync,
+and advanced terminal formatting.
+
+Intentional differences from Taskwarrior 3:
+- Numeric task ids are stable and never recycled or renumbered; closed tasks are
+  still exported with id 0.
 
 Known compatibility differences from Taskwarrior 3:
-- Numeric task ids are stable per task in the server API instead of
-  Taskwarrior's compact working-set ids (Taskwarrior renumbers active tasks and
-  exports completed/deleted tasks with id 0; Taskpacifist exports closed tasks
-  with id 0 but keeps stored ids stable).
 - Recurring tasks are materialized directly on completion instead of using a
   separate recurring template plus child instances with `mask`/`imask`.
 - Filter case sensitivity follows Taskwarrior 3's default (case-sensitive text

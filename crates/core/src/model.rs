@@ -4,7 +4,8 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::date::{TimeContext, format_utc, parse_datetime};
+use crate::date::{TimeContext, format_utc};
+use crate::urgency::{UrgencyConfig, calculate_urgency};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -189,9 +190,18 @@ pub fn refresh_waiting(tasks: &mut [Task], now: DateTime<Utc>) {
 }
 
 pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed> {
+    compute_all_with_config(tasks, ctx, &UrgencyConfig::default())
+}
+
+pub fn compute_all_with_config(
+    tasks: &[Task],
+    ctx: &TimeContext,
+    urgency_config: &UrgencyConfig,
+) -> HashMap<Uuid, Computed> {
     let by_uuid: HashMap<Uuid, &Task> = tasks.iter().map(|t| (t.uuid, t)).collect();
     let mut blocked_by_other: HashMap<Uuid, bool> = HashMap::new();
     let mut blocking: HashSet<Uuid> = HashSet::new();
+    let mut blocked_tasks: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
 
     for task in tasks {
         if !task.is_open() {
@@ -202,6 +212,7 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
                 if dep_task.is_open() {
                     blocked_by_other.insert(task.uuid, true);
                     blocking.insert(*dep);
+                    blocked_tasks.entry(*dep).or_default().push(task.uuid);
                 }
             }
         }
@@ -328,7 +339,15 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
             }
         }
 
-        let urgency = calculate_urgency(task, is_blocked, is_blocking, due_dt, scheduled_dt, now);
+        let urgency = calculate_urgency(
+            task,
+            is_blocked,
+            is_blocking,
+            due_dt,
+            scheduled_dt,
+            now,
+            urgency_config,
+        );
         out.insert(
             task.uuid,
             Computed {
@@ -340,89 +359,62 @@ pub fn compute_all(tasks: &[Task], ctx: &TimeContext) -> HashMap<Uuid, Computed>
             },
         );
     }
+    if urgency_config.inherit {
+        let base: HashMap<Uuid, f64> = out.iter().map(|(uuid, c)| (*uuid, c.urgency)).collect();
+        let mut resolved: HashMap<Uuid, f64> = HashMap::new();
+        let mut visiting: HashSet<Uuid> = HashSet::new();
+        let blocking_uuids: Vec<Uuid> = blocking.iter().copied().collect();
+        for uuid in blocking_uuids {
+            let value = resolve_inherited_urgency(
+                uuid,
+                &base,
+                &blocked_tasks,
+                &mut resolved,
+                &mut visiting,
+            );
+            if let Some(computed) = out.get_mut(&uuid) {
+                computed.urgency = round_urgency(value);
+            }
+        }
+    }
     out
 }
 
-fn urgency_count_factor(count: usize) -> f64 {
-    match count {
-        0 => 0.0,
-        1 => 0.8,
-        2 => 0.9,
-        _ => 1.0,
+fn resolve_inherited_urgency(
+    uuid: Uuid,
+    base: &HashMap<Uuid, f64>,
+    blocked_tasks: &HashMap<Uuid, Vec<Uuid>>,
+    resolved: &mut HashMap<Uuid, f64>,
+    visiting: &mut HashSet<Uuid>,
+) -> f64 {
+    if let Some(value) = resolved.get(&uuid) {
+        return *value;
     }
+    let own = base.get(&uuid).copied().unwrap_or(0.0);
+    let Some(children) = blocked_tasks.get(&uuid) else {
+        return own;
+    };
+    if !visiting.insert(uuid) {
+        return own;
+    }
+    let mut inherited = f64::NEG_INFINITY;
+    for child in children {
+        let child_value =
+            resolve_inherited_urgency(*child, base, blocked_tasks, resolved, visiting);
+        inherited = inherited.max(child_value);
+    }
+    visiting.remove(&uuid);
+    let mut value = own.max(inherited);
+    // Taskwarrior adds a small offset so blocking tasks sort above the tasks
+    // that inherit their urgency.
+    if own <= value {
+        value += 0.01;
+    }
+    resolved.insert(uuid, value);
+    value
 }
 
-fn calculate_urgency(
-    task: &Task,
-    is_blocked: bool,
-    is_blocking: bool,
-    due: Option<DateTime<Utc>>,
-    scheduled: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> f64 {
-    // Mirrors Taskwarrior 3.x defaults in src/Task.cpp.
-    let mut value = 0.0;
-    if task.project.is_some() {
-        value += 1.0;
-    }
-    if task.start.is_some() {
-        value += 4.0;
-    }
-    if let Some(scheduled) = scheduled {
-        if scheduled < now {
-            value += 5.0;
-        }
-    }
-    let waiting = task.status == TaskStatus::Waiting
-        || (task.status == TaskStatus::Pending
-            && task
-                .wait
-                .as_deref()
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                .map(|dt| dt.with_timezone(&Utc) > now)
-                .unwrap_or(false));
-    if waiting {
-        value -= 3.0;
-    }
-    if is_blocked {
-        value -= 5.0;
-    }
-    value += urgency_count_factor(task.annotations.len());
-    value += urgency_count_factor(task.tags.len());
-    match task.priority.as_deref() {
-        Some("H") => value += 6.0,
-        Some("M") => value += 3.9,
-        Some("L") => value += 1.8,
-        _ => {}
-    }
-    if let Some(due) = due {
-        // Linear ramp from 0.2 (14+ days away) to 1.0 (7+ days overdue).
-        let days_overdue = (now - due).num_seconds() as f64 / 86_400.0;
-        let factor = if days_overdue >= 7.0 {
-            1.0
-        } else if days_overdue >= -14.0 {
-            ((days_overdue + 14.0) * 0.8 / 21.0) + 0.2
-        } else {
-            0.2
-        };
-        value += 12.0 * factor;
-    }
-    if is_blocking {
-        value += 8.0;
-    }
-    let entry = task
-        .entry
-        .parse::<DateTime<Utc>>()
-        .ok()
-        .or_else(|| parse_datetime(&task.entry, &TimeContext::new(now, chrono_tz::UTC)).ok());
-    if let Some(entry) = entry {
-        let age_days = ((now - entry).num_seconds() / 86_400).max(0) as f64;
-        let capped = age_days.min(365.0) / 365.0;
-        value += 2.0 * capped;
-    }
-    if task.has_tag("next") {
-        value += 15.0;
-    }
+fn round_urgency(value: f64) -> f64 {
     (value * 100_000.0).round() / 100_000.0
 }
 

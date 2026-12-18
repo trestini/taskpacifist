@@ -440,6 +440,47 @@ async fn golden_export_and_filters_match_taskwarrior() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_urgency_configuration_and_inheritance_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-urgency").await else {
+        return;
+    };
+    golden.both_add(&["Base task"]);
+    golden.both_add(&[
+        "Proj task",
+        "project:foo.bar",
+        "priority:H",
+        "+next",
+        "+mytag",
+    ]);
+    golden.both_add(&["Blocked child", "depends:2"]);
+    golden.both_add(&["Keyword alpha task", "project:foo"]);
+
+    let cases: &[&[&str]] = &[
+        &[
+            "rc.urgency.project.coefficient=10",
+            "rc.urgency.blocked.coefficient=0",
+            "rc.urgency.blocking.coefficient=0",
+            "rc.urgency.uda.priority.H.coefficient=1",
+            "rc.urgency.user.tag.next.coefficient=0",
+            "rc.urgency.user.tag.mytag.coefficient=2",
+            "rc.urgency.user.project.foo.coefficient=3",
+            "rc.urgency.user.keyword.alpha.coefficient=4",
+        ],
+        &["rc.urgency.inherit=on"],
+        &[
+            "rc.urgency.age.max=0",
+            "rc.urgency.uda.priority.coefficient=7",
+        ],
+    ];
+
+    for case in cases {
+        let real = golden.real_export(case);
+        let ours = golden.our_export(case);
+        assert_exports_match(&real, &ours, &format!("urgency overrides {case:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn golden_date_expressions_match_taskwarrior() {
     let Some(golden) = Golden::start("golden-dates").await else {
         return;

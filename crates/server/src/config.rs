@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use taskpacifist_api::{Filter, ReportColumn, ReportInfo};
+use taskpacifist_core::UrgencyConfig;
 use turso::{Connection, Value};
 
 use crate::error::ApiError;
@@ -124,6 +125,16 @@ pub async fn load_effective_config(
         revision,
         updated_at,
     })
+}
+
+pub fn urgency_config(values: &BTreeMap<String, String>) -> UrgencyConfig {
+    let mut config = UrgencyConfig::default();
+    for (key, value) in values {
+        if key.starts_with("urgency.") {
+            config.apply_config(key, value);
+        }
+    }
+    config
 }
 
 pub fn parse_rc_overrides(pairs: &[(String, String)]) -> Vec<(String, String)> {

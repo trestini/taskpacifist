@@ -116,7 +116,8 @@ Supported commands:
   `burndown.{daily,weekly,monthly,annual}`, `timesheet`/`ts`, `calendar`/`cal`.
   `history` aliases `history.monthly`, `ghistory` aliases `ghistory.monthly`,
   and `burndown` aliases `burndown.weekly`.
-- Data and tools: `export`, `count`, `import`, `sync`, `calc`, `exec`/`execute`.
+- Data and tools: `export`, `count`, `import`, `sync` (stub informativo),
+  `calc`, `exec`/`execute`.
 
 `rc.key=value` overrides are accepted anywhere and forwarded as server request
 overrides. `edit` opens the task description in `$VISUAL`/`$EDITOR`.
@@ -227,7 +228,9 @@ calls run `on-add`/`on-modify`; `on-launch`/`on-exit` require a CLI hook session
   profile. `GET /v1/metrics` exposes request/error/rate-limit counters and
   uptime; `GET /health` verifies database connectivity.
 
-Not yet implemented: offline sync and full interactive TUI behavior.
+Out of scope: offline synchronization/replication and a full-screen interactive
+TUI. O Taskwarrior original também não possui TUI embutida; o comando `sync`
+permanece apenas como stub informativo de compatibilidade.
 
 Intentional differences from Taskwarrior 3:
 - Numeric task ids are stable and never recycled or renumbered; closed tasks are

@@ -7,11 +7,19 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use taskpacifist_server::{build_router, open_state};
+use taskpacifist_server::hardening::HardeningConfig;
+use taskpacifist_server::{build_router, open_state, open_state_with_hardening};
 use tower::ServiceExt;
 
 async fn test_app() -> Router {
     let state = open_state(":memory:", HashMap::new(), "UTC".to_string())
+        .await
+        .expect("open state");
+    build_router(state)
+}
+
+async fn test_app_with_hardening(hardening: HardeningConfig) -> Router {
+    let state = open_state_with_hardening(":memory:", HashMap::new(), "UTC".to_string(), hardening)
         .await
         .expect("open state");
     build_router(state)
@@ -1453,4 +1461,241 @@ async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
         headers.get("etag").unwrap().to_str().unwrap(),
         format!("\"{}-2\"", task["uuid"].as_str().unwrap())
     );
+}
+
+#[tokio::test]
+async fn rate_limiting_returns_429_and_exempts_health() {
+    let app = test_app_with_hardening(HardeningConfig {
+        rate_limit_rps: 5.0,
+        rate_limit_burst: 1.0,
+        ..Default::default()
+    })
+    .await;
+
+    let (status, headers, _) = send(&app, "GET", "/v1/info", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("x-ratelimit-limit").unwrap(), "1");
+    assert_eq!(headers.get("x-ratelimit-remaining").unwrap(), "0");
+
+    let (status, headers, body) = send(&app, "GET", "/v1/info", None, &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get("retry-after").is_some());
+    assert_eq!(headers.get("x-ratelimit-limit").unwrap(), "1");
+    assert_eq!(json_body(&body)["code"], "rate_limited");
+
+    let (status, _, body) = send(&app, "GET", "/health", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json_body(&body)["status"], "ok");
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let (status, headers, _) = send(&app, "GET", "/v1/info", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("x-ratelimit-remaining").is_some());
+}
+
+#[tokio::test]
+async fn body_size_limits_are_applied_per_endpoint() {
+    let app = test_app_with_hardening(HardeningConfig {
+        max_body_bytes: 4096,
+        max_task_bytes: 64,
+        max_import_bytes: 2048,
+        max_query_bytes: 64,
+        max_config_bytes: 64,
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+
+    let big_description = "x".repeat(200);
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({"description": big_description})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json_body(&body)["code"], "payload_too_large");
+
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({"description": "ok"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let (status, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": format!("description:{}", "y".repeat(80))})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json_body(&body)["code"], "payload_too_large");
+
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        "/v1/config",
+        Some(json!({"set": {"default.project": "z".repeat(80)}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json_body(&body)["code"], "payload_too_large");
+
+    // The import endpoint has its own larger dedicated limit.
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/import",
+        Some(json!([{"description": "i".repeat(120), "status": "pending"}])),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json_body(&body)["imported"], 1);
+}
+
+#[tokio::test]
+async fn audit_log_request_ids_health_and_metrics_are_exposed() {
+    let app = test_app().await;
+    let (status, headers, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({"description": "Audited task"})),
+        &[("x-request-id", "audit-test-1")],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers.get("x-request-id").unwrap(), "audit-test-1");
+
+    let (status, headers, _) = send(
+        &app,
+        "PATCH",
+        "/v1/tasks/1",
+        Some(json!({"set": {"project": "Audit"}})),
+        &[("if-match", headers.get("etag").unwrap().to_str().unwrap())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let generated_request_id = headers
+        .get("x-request-id")
+        .expect("generated request id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        generated_request_id.starts_with("req-"),
+        "{generated_request_id}"
+    );
+
+    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=10", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let audit = json_body(&body);
+    let entries = audit["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let second = entries
+        .iter()
+        .find(|entry| entry["request_id"] == "audit-test-1")
+        .expect("first audit entry");
+    assert_eq!(second["method"], "POST");
+    assert_eq!(second["path"], "/v1/tasks");
+    assert_eq!(second["status"], 201);
+    assert!(second["timestamp"].as_str().is_some());
+    let first = entries
+        .iter()
+        .find(|entry| entry["request_id"] == generated_request_id)
+        .expect("second audit entry");
+    assert_eq!(first["method"], "PATCH");
+    assert_eq!(first["path"], "/v1/tasks/1");
+    assert_eq!(first["status"], 200);
+
+    let (status, _, body) = send(&app, "GET", "/health", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let health = json_body(&body);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+
+    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = json_body(&body);
+    assert!(metrics["requests_total"].as_u64().unwrap() >= 4);
+    assert!(metrics["client_errors_total"].is_u64());
+    assert!(metrics["server_errors_total"].is_u64());
+    assert!(metrics["rate_limited_total"].is_u64());
+    assert!(metrics["uptime_seconds"].is_u64());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_test_concurrent_mixed_requests() {
+    let app = test_app_with_hardening(HardeningConfig {
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let mut handles = Vec::new();
+    for i in 0..40 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            let (status, _, body) = send(
+                &app,
+                "POST",
+                "/v1/tasks",
+                Some(json!({"description": format!("Load {i}"), "project": "Load"})),
+                &[],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("join load create");
+    }
+    let mut read_handles = Vec::new();
+    for _ in 0..20 {
+        let app = app.clone();
+        read_handles.push(tokio::spawn(async move {
+            let (status, _, body) = send(
+                &app,
+                "QUERY",
+                "/v1/tasks",
+                Some(json!({"filter": "project:Load", "limit": 100})),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json_body(&body)["total"], 40);
+        }));
+    }
+    for handle in read_handles {
+        handle.await.expect("join load read");
+    }
+    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=100", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["entries"].as_array().unwrap().len(), 40);
 }

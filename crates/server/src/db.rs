@@ -81,6 +81,16 @@ pub async fn init_schema(conn: &Connection) -> Result<(), ApiError> {
             created_at TEXT NOT NULL,
             PRIMARY KEY (profile, key)
         );
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            profile TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_log_profile ON audit_log(profile);
         "#,
     )
     .await?;
@@ -628,6 +638,68 @@ pub async fn list_operations(
         });
     }
     Ok(out)
+}
+
+pub struct StoredAuditEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub request_id: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+}
+
+pub async fn record_audit(
+    conn: &Connection,
+    profile: &str,
+    timestamp: &str,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+) -> Result<(), ApiError> {
+    let id = Uuid::new_v4().to_string();
+    let status_text = status.to_string();
+    conn.execute(
+        "INSERT INTO audit_log (id, profile, timestamp, request_id, method, path, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [
+            id.as_str(),
+            profile,
+            timestamp,
+            request_id,
+            method,
+            path,
+            status_text.as_str(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn list_audit(
+    conn: &Connection,
+    profile: &str,
+    limit: i64,
+) -> Result<Vec<StoredAuditEntry>, ApiError> {
+    let limit_text = limit.to_string();
+    let mut rows = conn
+        .query(
+            "SELECT id, timestamp, request_id, method, path, status FROM audit_log WHERE profile = ?1 ORDER BY rowid DESC LIMIT ?2",
+            [profile, limit_text.as_str()],
+        )
+        .await?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next().await? {
+        entries.push(StoredAuditEntry {
+            id: row_required_text(&row, 0)?,
+            timestamp: row_required_text(&row, 1)?,
+            request_id: row_required_text(&row, 2)?,
+            method: row_required_text(&row, 3)?,
+            path: row_required_text(&row, 4)?,
+            status: row_int(&row, 5)? as u16,
+        });
+    }
+    Ok(entries)
 }
 
 pub async fn load_operation(

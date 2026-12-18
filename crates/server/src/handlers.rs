@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -13,13 +16,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use taskpacifist_api::{
-    ActionError, ActiveContext, BurndownPoint, BurndownResponse, CalendarDay, CalendarResponse,
-    Capabilities, Config, ConfigPatch, Context, ContextDefinition, ContextsResponse, CountResult,
-    ExportQuery, Filter as ApiFilter, HistoryBucket, HistoryMonth, HistoryResponse, ImportResult,
-    Info, Operation, ProjectsResponse, ReportsResponse, StatsResponse, SummaryBucket,
-    SummaryResponse, TagsResponse, Task, TaskActionRequest, TaskActionResult, TaskCreate,
-    TaskModification, TaskMutationResult, TaskQuery, TimesheetDay, TimesheetEntry,
-    TimesheetResponse, UndoRequest, UndoResult, UndoStack, UserInfo,
+    ActionError, ActiveContext, AuditEntry, AuditLogResponse, BurndownPoint, BurndownResponse,
+    CalendarDay, CalendarResponse, Capabilities, Config, ConfigPatch, Context, ContextDefinition,
+    ContextsResponse, CountResult, ExportQuery, Filter as ApiFilter, HealthResponse, HistoryBucket,
+    HistoryMonth, HistoryResponse, ImportResult, Info, MetricsResponse, Operation,
+    ProjectsResponse, ReportsResponse, StatsResponse, SummaryBucket, SummaryResponse, TagsResponse,
+    Task, TaskActionRequest, TaskActionResult, TaskCreate, TaskModification, TaskMutationResult,
+    TaskQuery, TimesheetDay, TimesheetEntry, TimesheetResponse, UndoRequest, UndoResult, UndoStack,
+    UserInfo,
 };
 use taskpacifist_core::{
     Annotation as DomainAnnotation, Computed, Task as DomainTask, TaskStatus, TimeContext,
@@ -80,15 +84,272 @@ pub fn app(state: crate::state::AppState) -> Router {
             put(put_context_handler).delete(delete_context_handler),
         )
         .route("/hooks/launch", post(hooks_launch))
-        .route("/hooks/exit", post(hooks_exit));
+        .route("/hooks/exit", post(hooks_exit))
+        .route("/audit", get(list_audit_handler))
+        .route("/metrics", get(get_metrics_handler));
     let api = api.layer(middleware::from_fn_with_state(
         state.clone(),
         idempotency_middleware,
     ));
     Router::new()
+        .route("/health", get(health_handler))
         .nest("/v1", api)
-        .with_state(state)
+        .with_state(state.clone())
         .layer(middleware::from_fn(hook_feedback_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            body_limit_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(state.hardening.max_body_bytes))
+        .layer(middleware::from_fn_with_state(
+            state,
+            observability_middleware,
+        ))
+}
+
+fn new_request_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("req-{}-{nanos}-{counter}", std::process::id())
+}
+
+async fn body_limit_middleware(
+    State(state): State<crate::state::AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let limit = state.hardening.body_limit_for(&path);
+    if let Some(declared) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && declared > limit
+    {
+        return ApiError::payload_too_large(limit).into_response();
+    }
+    if matches!(method.as_str(), "POST" | "PATCH" | "PUT" | "QUERY") {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, limit).await {
+            Ok(bytes) => bytes,
+            Err(_) => return ApiError::payload_too_large(limit).into_response(),
+        };
+        let request = Request::from_parts(parts, Body::from(bytes));
+        next.run(request).await
+    } else {
+        next.run(request).await
+    }
+}
+
+async fn rate_limit_middleware(
+    State(state): State<crate::state::AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    let key = state
+        .authenticate(request.headers())
+        .unwrap_or_else(|_| "anonymous".to_string());
+    match state.rate_limiter.check(&key) {
+        crate::hardening::RateDecision::Denied {
+            retry_after_secs,
+            limit,
+        } => {
+            state
+                .metrics
+                .rate_limited_total
+                .fetch_add(1, Ordering::Relaxed);
+            ApiError::rate_limited(retry_after_secs, limit).into_response()
+        }
+        crate::hardening::RateDecision::Allowed { remaining, limit } => {
+            let mut response = next.run(request).await;
+            if let Ok(value) = header::HeaderValue::from_str(&limit.to_string()) {
+                response.headers_mut().insert("x-ratelimit-limit", value);
+            }
+            if let Ok(value) = header::HeaderValue::from_str(&remaining.to_string()) {
+                response
+                    .headers_mut()
+                    .insert("x-ratelimit-remaining", value);
+            }
+            response
+        }
+    }
+}
+
+async fn observability_middleware(
+    State(state): State<crate::state::AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        })
+        .map(str::to_string)
+        .unwrap_or_else(new_request_id);
+    let auth_profile = state.authenticate(request.headers()).ok();
+    let mut response = next.run(request).await;
+    let status = response.status().as_u16();
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(value) = header::HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    state.metrics.record_response(status);
+    let profile_label = auth_profile.as_deref().unwrap_or("anonymous");
+    if status >= 500 {
+        tracing::error!(
+            target: "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            profile = %profile_label,
+            "request completed"
+        );
+    } else if status >= 400 {
+        tracing::warn!(
+            target: "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            profile = %profile_label,
+            "request completed"
+        );
+    } else {
+        tracing::info!(
+            target: "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            profile = %profile_label,
+            "request completed"
+        );
+    }
+
+    let is_mutation = matches!(method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE");
+    let idempotent_replay = response.headers().contains_key("idempotent-replayed");
+    if state.hardening.audit_enabled
+        && is_mutation
+        && !path.starts_with("/v1/hooks/")
+        && !idempotent_replay
+        && let Some(profile) = auth_profile
+    {
+        let timestamp = taskpacifist_core::format_utc(chrono::Utc::now());
+        let guard = state.db.lock().await;
+        if let Err(err) = db::record_audit(
+            &guard,
+            &profile,
+            &timestamp,
+            &request_id,
+            &method,
+            &path,
+            status,
+        )
+        .await
+        {
+            tracing::error!(error = ?err, "failed to write audit log entry");
+        }
+    }
+    response
+}
+
+async fn health_handler(State(state): State<crate::state::AppState>) -> Result<Response, ApiError> {
+    let guard = state.db.lock().await;
+    if let Err(err) = guard.query("SELECT 1", Vec::<turso::Value>::new()).await {
+        tracing::error!(error = ?err, "health check database query failed");
+        return Err(ApiError::service_unavailable("database unavailable"));
+    }
+    drop(guard);
+    let body = HealthResponse {
+        status: "ok".to_string(),
+        version: state.server_version.clone(),
+        uptime_seconds: state.started_at.elapsed().as_secs(),
+    };
+    Ok(json_response(StatusCode::OK, &body, None))
+}
+
+async fn get_metrics_handler(
+    State(state): State<crate::state::AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _profile = state.authenticate(&headers)?;
+    let snapshot = state.metrics.snapshot();
+    let body = MetricsResponse {
+        uptime_seconds: state.started_at.elapsed().as_secs(),
+        requests_total: snapshot.requests_total,
+        client_errors_total: snapshot.client_errors_total,
+        server_errors_total: snapshot.server_errors_total,
+        rate_limited_total: snapshot.rate_limited_total,
+    };
+    Ok(json_response(StatusCode::OK, &body, None))
+}
+
+async fn list_audit_handler(
+    State(state): State<crate::state::AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let profile = state.authenticate(&headers)?;
+    let pairs = query_pairs(raw)?;
+    let limit = match param(&pairs, "limit") {
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                ApiError::validation_field(
+                    "limit",
+                    "invalid_limit",
+                    "limit must be a positive integer",
+                )
+            })?
+            .min(1000) as i64,
+        None => 100,
+    };
+    let guard = state.db.lock().await;
+    let entries = db::list_audit(&guard, &profile, limit).await?;
+    let response = AuditLogResponse {
+        entries: entries
+            .into_iter()
+            .map(|entry| AuditEntry {
+                id: entry.id,
+                timestamp: entry.timestamp,
+                request_id: entry.request_id,
+                method: entry.method,
+                path: entry.path,
+                status: entry.status,
+            })
+            .collect(),
+    };
+    Ok(json_response(StatusCode::OK, &response, None))
 }
 
 async fn hook_feedback_middleware(request: Request, next: Next) -> Response {

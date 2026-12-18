@@ -29,9 +29,15 @@ info:
     - Every task carries a revision and an ETag. Direct edits use `If-Match` to
       prevent lost updates.
     - Creating mutations accept `Idempotency-Key` for safe retries.
-    - Analytical commands (stats, summary, calendar, burndown, timesheet,
-      history) and offline sync are not part of API 1.0; they are additive
-      endpoints introduced in later 1.x releases.
+    - Taskwarrior hooks (`hooks=on`) run server-side on `on-add`/`on-modify`
+      and, for CLI invocations, `on-launch`/`on-exit`. Hook feedback is returned
+      in `X-Taskpacifist-Hook-Feedback` headers and hook aborts use problem code
+      `hook_error` (HTTP 422, CLI exit code 4).
+    - Production hardening: per-endpoint request body limits return 413
+      `payload_too_large`, per-principal token-bucket rate limiting returns 429
+      `rate_limited` with `Retry-After` and `X-RateLimit-*` headers, mutating
+      requests are persisted to an audit log, and every response carries
+      `X-Request-Id`.
   version: 1.0.0
   license:
     name: MIT
@@ -61,7 +67,71 @@ tags:
     description: Named filters applied by default
   - name: Undo
     description: Operation history and undo
+  - name: Operations
+    description: Health, metrics and audit inspection
 paths:
+  /health:
+    servers:
+      - url: /
+    get:
+      tags: [Operations]
+      operationId: health
+      summary: Liveness and database health
+      description: Unauthenticated health check, exempt from rate limiting. This path is served at the server root rather than under `/v1`.
+      security: []
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /audit:
+    get:
+      tags: [Operations]
+      operationId: listAuditLog
+      summary: List recent audit entries
+      description: Returns persisted audit records for mutating requests made by the authenticated profile, most recent first. Hook session endpoints are not audited; replayed idempotent responses are not audited again.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of entries (1-1000).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: getMetrics
+      summary: Runtime request metrics
+      responses:
+        '200':
+          description: Metrics snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /info:
     get:
       tags: [Info]
@@ -1281,6 +1351,34 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
+    TooManyRequests:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+        X-RateLimit-Limit:
+          schema:
+            type: integer
+        X-RateLimit-Remaining:
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PayloadTooLarge:
+      description: Request body exceeds the endpoint size limit
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Server dependency is unavailable
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
   schemas:
     Info:
       type: object
@@ -2457,3 +2555,54 @@ components:
           type: string
         detail:
           type: string
+
+    HealthResponse:
+      type: object
+      required: [status, version, uptimeSeconds]
+      properties:
+        status:
+          type: string
+        version:
+          type: string
+        uptimeSeconds:
+          type: integer
+    MetricsResponse:
+      type: object
+      required: [uptimeSeconds, requestsTotal, clientErrorsTotal, serverErrorsTotal, rateLimitedTotal]
+      properties:
+        uptimeSeconds:
+          type: integer
+        requestsTotal:
+          type: integer
+        clientErrorsTotal:
+          type: integer
+        serverErrorsTotal:
+          type: integer
+        rateLimitedTotal:
+          type: integer
+    AuditEntry:
+      type: object
+      required: [id, timestamp, requestId, method, path, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time
+        requestId:
+          type: string
+        method:
+          type: string
+        path:
+          type: string
+        status:
+          type: integer
+    AuditLogResponse:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEntry'

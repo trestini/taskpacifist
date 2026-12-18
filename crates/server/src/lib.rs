@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod handlers;
+pub mod hardening;
 pub mod hooks;
 pub mod query;
 pub mod state;
@@ -23,6 +24,16 @@ pub async fn open_state(
     tokens: HashMap<String, String>,
     default_timezone: String,
 ) -> Result<AppState, error::ApiError> {
+    let hardening = hardening::HardeningConfig::from_env();
+    open_state_with_hardening(path, tokens, default_timezone, hardening).await
+}
+
+pub async fn open_state_with_hardening(
+    path: &str,
+    tokens: HashMap<String, String>,
+    default_timezone: String,
+    hardening: hardening::HardeningConfig,
+) -> Result<AppState, error::ApiError> {
     let database = turso::Builder::new_local(path)
         .build()
         .await
@@ -31,6 +42,10 @@ pub async fn open_state(
         .connect()
         .map_err(|e| error::ApiError::internal(format!("failed to connect database: {e}")))?;
     db::init_schema(&connection).await?;
+    let rate_limiter = Arc::new(hardening::RateLimiter::new(
+        hardening.rate_limit_rps,
+        hardening.rate_limit_burst,
+    ));
     Ok(AppState {
         db: Arc::new(Mutex::new(connection)),
         tokens: Arc::new(tokens),
@@ -38,5 +53,9 @@ pub async fn open_state(
         default_timezone,
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         hook_sessions: Arc::new(Mutex::new(HashMap::new())),
+        hardening,
+        rate_limiter,
+        metrics: Arc::new(hardening::Metrics::default()),
+        started_at: std::time::Instant::now(),
     })
 }

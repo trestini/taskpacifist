@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use taskpacifist_server::{build_router, open_state};
+use taskpacifist_server::{build_router, open_state_with_hardening};
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -44,7 +44,15 @@ async fn main() {
         tracing::warn!("no bearer tokens configured; authentication is disabled");
     }
 
-    let state = match open_state(&db_path, tokens, timezone).await {
+    let hardening = taskpacifist_server::hardening::HardeningConfig::from_env();
+    tracing::info!(
+        rate_limit_rps = hardening.rate_limit_rps,
+        rate_limit_burst = hardening.rate_limit_burst,
+        max_body_bytes = hardening.max_body_bytes,
+        audit_enabled = hardening.audit_enabled,
+        "hardening configuration loaded"
+    );
+    let state = match open_state_with_hardening(&db_path, tokens, timezone, hardening).await {
         Ok(state) => state,
         Err(err) => {
             tracing::error!(error = ?err, "failed to initialize server");

@@ -119,6 +119,38 @@ impl ApiError {
         )
     }
 
+    pub fn payload_too_large(limit: usize) -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Payload Too Large",
+            format!("request body exceeds the limit of {limit} bytes"),
+        )
+    }
+
+    pub fn rate_limited(retry_after_secs: u64, limit: u64) -> Self {
+        let mut err = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too Many Requests",
+            format!("rate limit exceeded; retry after {retry_after_secs} seconds"),
+        );
+        err.headers
+            .push(("retry-after", retry_after_secs.to_string()));
+        err.headers.push(("x-ratelimit-limit", limit.to_string()));
+        err.headers.push(("x-ratelimit-remaining", "0".to_string()));
+        err
+    }
+
+    pub fn service_unavailable(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "Service Unavailable",
+            detail,
+        )
+    }
+
     pub fn hook_error(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

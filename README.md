@@ -44,6 +44,14 @@ Server environment variables:
 | `TASKPACIFIST_TOKEN` | unset | Single bearer token mapped to profile `default` |
 | `TASKPACIFIST_TOKENS` | unset | Comma list of `token:profile` pairs |
 | `TASKPACIFIST_TIMEZONE` | `UTC` | Default IANA time zone |
+| `TASKPACIFIST_MAX_BODY_BYTES` | `16777216` | Global request body cap |
+| `TASKPACIFIST_MAX_TASK_BYTES` | `1048576` | Body cap for `/v1/tasks` and task action routes |
+| `TASKPACIFIST_MAX_IMPORT_BYTES` | `max_body` | Body cap for `/v1/import` |
+| `TASKPACIFIST_MAX_QUERY_BYTES` | `1048576` | Body cap for QUERY and other routes |
+| `TASKPACIFIST_MAX_CONFIG_BYTES` | `262144` | Body cap for `/v1/config` |
+| `TASKPACIFIST_RATE_LIMIT_RPS` | `100` | Per-principal token refill rate (`0` disables rate limiting) |
+| `TASKPACIFIST_RATE_LIMIT_BURST` | `200` | Per-principal token bucket size |
+| `TASKPACIFIST_AUDIT` | `on` | Persist mutating requests to the audit log |
 
 CLI environment variables:
 
@@ -143,6 +151,8 @@ column modifiers (for example `due.countdown`, `project.parent`,
   (`period`, `cumulative` and `filter`)
 - `GET /v1/projects`, `GET /v1/tags`, `GET /v1/reports`
 - `GET/PUT/DELETE /v1/contexts`, `GET/PUT /v1/contexts/active`
+- `GET /health` (server root), `GET /v1/metrics`, `GET /v1/audit`
+- `POST /v1/hooks/launch`, `POST /v1/hooks/exit` (CLI hook sessions)
 
 Urgency reads the standard Taskwarrior configuration keys (`urgency.*.coefficient`,
 `urgency.age.max`, `urgency.inherit`, `urgency.uda.*`, `urgency.user.project.*`,
@@ -175,8 +185,49 @@ Mutating requests accept `Idempotency-Key`; successful responses are replayed
 with `Idempotent-Replayed: true`, and reusing a key with a different request
 returns 422.
 
-Not yet implemented: Taskwarrior hooks, offline sync, and full interactive
-TUI behavior.
+## Taskwarrior hooks
+
+Hooks run server-side when `hooks` is enabled (default `on`). Executable files
+are discovered directly in `hooks.location`, or in `<data.location>/hooks`
+(default `~/.task/hooks`), sorted lexicographically. A script participates in an
+event when its path contains `/<event>` (for example `on-add.01.py`). Events:
+
+- `on-launch` and `on-exit` wrap each `tp` invocation. The CLI opens a hook
+  session with `POST /v1/hooks/launch` and closes it with `POST /v1/hooks/exit`;
+  failure of a launch/modify/add hook aborts the invocation and skips `on-exit`.
+- `on-add` runs for new tasks (`add`, `log`, `duplicate`, `import` of new tasks,
+  materialized recurrence children).
+- `on-modify` runs for mutations and cascades (`modify`, `done`, `delete`,
+  `start`, `stop`, `annotate`, `denotate`, `import` merges, recurrence mask
+  updates).
+
+Each script receives `api:2`, `args:`, `command:`, `rc:`, `data:` and `version:`
+arguments, task JSON on stdin (`on-add`: one task; `on-modify`: original and
+modified; `on-exit`: changed tasks) and must emit task JSON on stdout;
+`on-launch`/`on-exit` must emit no task JSON. Multiple hooks chain: the next
+script sees the previous script's output. Non-JSON stdout and script stderr are
+returned as feedback footnotes on stderr by the CLI. A nonzero exit, missing or
+invalid JSON, wrong task UUID, or wrong task count aborts the command with CLI
+exit code 4 (API problem `hook_error`) and rolls back the mutation. Direct API
+calls run `on-add`/`on-modify`; `on-launch`/`on-exit` require a CLI hook session.
+
+## Production hardening
+
+- Per-principal token-bucket rate limiting returns `429` problem
+  `rate_limited` with `Retry-After`, `X-RateLimit-Limit` and
+  `X-RateLimit-Remaining`; `/health` is exempt. Allowed responses also include
+  the rate limit headers.
+- Dedicated body size limits are enforced per endpoint, returning `413`
+  `payload_too_large` before the handler runs.
+- Mutating requests are recorded in a persistent `audit_log` table with a
+  generated or propagated `X-Request-Id` (returned on every response), actor
+  profile, timestamp, method, path and status, independent of the undo journal.
+  `GET /v1/audit?limit=N` lists entries for the authenticated profile.
+- Structured request logs include request id, method, path, status, latency and
+  profile. `GET /v1/metrics` exposes request/error/rate-limit counters and
+  uptime; `GET /health` verifies database connectivity.
+
+Not yet implemented: offline sync and full interactive TUI behavior.
 
 Intentional differences from Taskwarrior 3:
 - Numeric task ids are stable and never recycled or renumbered; closed tasks are
@@ -207,5 +258,6 @@ Taskpacifist and the real `task` 3.x binary in isolated environments and compare
 normalized exports, filters, counts, date expressions, modifications,
 annotations, dependencies, recurrence templates/masks/until/duplicates and
 recurrence confirmation cascades, configurable urgency and inheritance,
-start/stop, duplicate, complete, delete and undo.
+start/stop, duplicate, complete, delete, purge, log, append/prepend, hooks
+(including chaining, feedback and failure exit codes) and undo.
 If a Taskwarrior 3.x binary is not on `PATH`, those tests are skipped.

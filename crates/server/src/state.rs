@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::http::{HeaderMap, header};
 use chrono::Utc;
@@ -8,6 +9,7 @@ use tokio::sync::Mutex;
 use turso::Connection;
 
 use crate::error::ApiError;
+use crate::hardening::{HardeningConfig, Metrics, RateLimiter};
 use crate::hooks::HookSession;
 
 #[derive(Clone)]
@@ -18,6 +20,10 @@ pub struct AppState {
     pub default_timezone: String,
     pub server_version: String,
     pub hook_sessions: Arc<Mutex<HashMap<String, HookSession>>>,
+    pub hardening: HardeningConfig,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub metrics: Arc<Metrics>,
+    pub started_at: Instant,
 }
 
 impl AppState {

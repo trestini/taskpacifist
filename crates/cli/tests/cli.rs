@@ -28,6 +28,27 @@ fn task(url: &str, args: &[&str]) -> std::process::Output {
     output
 }
 
+fn task_with_input(url: &str, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .env("TASKPACIFIST_URL", url)
+        .env_remove("TASKPACIFIST_TOKEN")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tp binary");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for tp")
+}
+
 fn run_ok(url: &str, args: &[&str]) -> String {
     let output = task(url, args);
     if !output.status.success() {
@@ -714,6 +735,268 @@ async fn cli_metadata_and_inspection_commands() {
 
     let out = run_ok(&url, &["news"]);
     assert!(out.contains("You are up to date!"), "{out}");
+
+    handle.abort();
+}
+
+fn export_tasks(url: &str) -> Vec<serde_json::Value> {
+    let out = run_ok(url, &["export"]);
+    if let Ok(tasks) = serde_json::from_str::<Vec<serde_json::Value>>(&out) {
+        return tasks;
+    }
+    out.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("export line json"))
+        .collect()
+}
+
+fn task_by_uuid<'a>(tasks: &'a [serde_json::Value], uuid: &str) -> &'a serde_json::Value {
+    tasks
+        .iter()
+        .find(|task| task["uuid"].as_str() == Some(uuid))
+        .unwrap_or_else(|| panic!("task {uuid} missing from {tasks:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_recurrence_confirmation_cascades_and_prompts() {
+    let (url, handle) = spawn_server().await;
+    run_ok(
+        &url,
+        &[
+            "add",
+            "Daily",
+            "series",
+            "recur:daily",
+            "due:yesterday",
+            "+base",
+        ],
+    );
+    let exported = export_tasks(&url);
+    let template = exported
+        .iter()
+        .find(|task| task["status"] == "recurring")
+        .expect("recurring template");
+    let template_uuid = template["uuid"].as_str().unwrap().to_string();
+    let mut children: Vec<serde_json::Value> = exported
+        .iter()
+        .filter(|task| task["parent"].as_str() == Some(template_uuid.as_str()))
+        .cloned()
+        .collect();
+    children.sort_by_key(|task| task["id"].as_i64().unwrap_or(0));
+    assert!(
+        children.len() >= 2,
+        "expected recurrence children: {children:?}"
+    );
+    let child0_id = children[0]["id"].as_i64().unwrap().to_string();
+    let child0_uuid = children[0]["uuid"].as_str().unwrap().to_string();
+    let child1_uuid = children[1]["uuid"].as_str().unwrap().to_string();
+
+    // rc.recurrence.confirmation=yes propagates modify to siblings and template.
+    let out = run_ok(
+        &url,
+        &[
+            "rc.confirmation=off",
+            "rc.recurrence.confirmation=yes",
+            &child0_id,
+            "modify",
+            "project:Series",
+            "+series",
+        ],
+    );
+    assert!(out.contains("Modified 1 task."), "{out}");
+    let exported = export_tasks(&url);
+    for uuid in [&child0_uuid, &child1_uuid, &template_uuid] {
+        let task = task_by_uuid(&exported, uuid);
+        assert_eq!(task["project"], "Series", "{uuid}");
+        assert!(task["tags"].as_array().unwrap().contains(&"series".into()));
+    }
+    run_ok(&url, &["undo"]);
+
+    // rc.recurrence.confirmation=no appends only to the selected child.
+    let out = run_ok(
+        &url,
+        &[
+            "rc.confirmation=off",
+            "rc.recurrence.confirmation=no",
+            &child0_id,
+            "append",
+            "tail",
+        ],
+    );
+    assert!(out.contains("Appended 1 task."), "{out}");
+    let exported = export_tasks(&url);
+    assert_eq!(
+        task_by_uuid(&exported, &child0_uuid)["description"],
+        "Daily series tail"
+    );
+    assert_eq!(
+        task_by_uuid(&exported, &child1_uuid)["description"],
+        "Daily series"
+    );
+    assert_eq!(
+        task_by_uuid(&exported, &template_uuid)["description"],
+        "Daily series"
+    );
+    run_ok(&url, &["undo"]);
+
+    // Prompt mode reads confirmation from stdin and cascades when accepted.
+    let output = task_with_input(
+        &url,
+        &[
+            "rc.confirmation=off",
+            &child0_id,
+            "modify",
+            "project:Prompted",
+        ],
+        "yes\n",
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Do you want to modify all pending recurrences"),
+        "{stdout}"
+    );
+    let exported = export_tasks(&url);
+    for uuid in [&child0_uuid, &child1_uuid, &template_uuid] {
+        assert_eq!(task_by_uuid(&exported, uuid)["project"], "Prompted");
+    }
+    run_ok(&url, &["undo"]);
+
+    // Declining the prompt leaves siblings and template untouched.
+    let output = task_with_input(
+        &url,
+        &[
+            "rc.confirmation=off",
+            &child0_id,
+            "modify",
+            "project:Declined",
+        ],
+        "no\n",
+    );
+    assert!(output.status.success());
+    let exported = export_tasks(&url);
+    assert_eq!(task_by_uuid(&exported, &child0_uuid)["project"], "Declined");
+    assert!(
+        task_by_uuid(&exported, &child1_uuid)
+            .get("project")
+            .is_none()
+    );
+    assert!(
+        task_by_uuid(&exported, &template_uuid)
+            .get("project")
+            .is_none()
+    );
+    run_ok(&url, &["undo"]);
+
+    // Annotating with confirmation cascades to the series.
+    run_ok(
+        &url,
+        &[
+            "rc.confirmation=off",
+            "rc.recurrence.confirmation=yes",
+            &child0_id,
+            "annotate",
+            "shared note",
+        ],
+    );
+    let exported = export_tasks(&url);
+    for uuid in [&child0_uuid, &child1_uuid, &template_uuid] {
+        let annotations = task_by_uuid(&exported, uuid)["annotations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(annotations.len(), 1, "{uuid}");
+        assert_eq!(annotations[0]["description"], "shared note");
+    }
+    run_ok(&url, &["undo"]);
+
+    // Deleting a child with confirmation deletes siblings and the template too.
+    let output = task_with_input(
+        &url,
+        &["rc.confirmation=off", &child0_id, "delete"],
+        "yes\n",
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = export_tasks(&url);
+    assert_eq!(task_by_uuid(&exported, &child0_uuid)["status"], "deleted");
+    assert_eq!(task_by_uuid(&exported, &child1_uuid)["status"], "deleted");
+    assert_eq!(task_by_uuid(&exported, &template_uuid)["status"], "deleted");
+    run_ok(&url, &["undo"]);
+
+    // Prepare a deleted template with deleted children for purge prompts.
+    let template_id = task_by_uuid(&export_tasks(&url), &template_uuid)["id"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+    run_ok(
+        &url,
+        &[
+            "rc.confirmation=off",
+            "rc.recurrence.confirmation=no",
+            &template_id,
+            "delete",
+        ],
+    );
+    let exported = export_tasks(&url);
+    for child in &children {
+        let id = child["id"].as_i64().unwrap().to_string();
+        run_ok(
+            &url,
+            &[
+                "rc.confirmation=off",
+                "rc.recurrence.confirmation=no",
+                &id,
+                "delete",
+            ],
+        );
+    }
+    assert_eq!(task_by_uuid(&exported, &template_uuid)["status"], "deleted");
+
+    // recurrence.confirmation=no aborts purging a template with deleted children.
+    let output = task(
+        &url,
+        &[
+            "rc.confirmation=off",
+            "rc.recurrence.confirmation=no",
+            &template_id,
+            "purge",
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Purge operation aborted."), "{stderr}");
+
+    // Prompt mode asks about deleted children and purges them when accepted.
+    let output = task_with_input(
+        &url,
+        &["rc.confirmation=off", &template_id, "purge"],
+        "yes\n",
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("deleted children tasks will be purged as well"),
+        "{stdout}"
+    );
+    let exported = export_tasks(&url);
+    assert!(exported.iter().all(|task| {
+        let uuid = task["uuid"].as_str().unwrap_or_default();
+        uuid != template_uuid && !children.iter().any(|c| c["uuid"] == uuid)
+    }));
 
     handle.abort();
 }

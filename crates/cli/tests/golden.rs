@@ -108,6 +108,50 @@ impl Golden {
             .expect("run our task")
     }
 
+    fn real_with_input(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        let mut child = Command::new("task")
+            .env("TASKRC", &self.taskrc)
+            .env("TZ", "UTC")
+            .env_remove("TASKDATA")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(["rc.confirmation=off", "rc.verbose=nothing"])
+            .args(args)
+            .spawn()
+            .expect("spawn real task");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write real stdin");
+        child.wait_with_output().expect("wait for real task")
+    }
+
+    fn ours_with_input(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        let mut child = Command::new(OUR_BIN)
+            .env("TASKPACIFIST_URL", &self.url)
+            .env("TZ", "UTC")
+            .env_remove("TASKPACIFIST_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .arg("rc.confirmation=off")
+            .args(args)
+            .spawn()
+            .expect("spawn our task");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write our stdin");
+        child.wait_with_output().expect("wait for our task")
+    }
+
     fn both_ok(&self, args: &[&str]) {
         for (label, output) in [
             ("real task", self.real(args)),
@@ -912,4 +956,318 @@ async fn golden_metadata_and_inspection_commands_match_taskwarrior() {
     real_lines.sort();
     our_lines.sort();
     assert_eq!(our_lines, real_lines, "_urgency output");
+}
+
+fn recurring_template_uuid(tasks: &[Value]) -> String {
+    tasks
+        .iter()
+        .find(|t| t.get("status").and_then(|v| v.as_str()) == Some("recurring"))
+        .and_then(|t| string_field(t, "uuid"))
+        .unwrap_or_else(|| panic!("no recurring template in {tasks:?}"))
+}
+
+fn pending_children_for_template(tasks: &[Value], template_uuid: &str) -> Vec<String> {
+    let mut children: Vec<(i64, String)> = tasks
+        .iter()
+        .filter(|t| {
+            string_field(t, "parent").as_deref() == Some(template_uuid)
+                && t.get("status").and_then(|v| v.as_str()) == Some("pending")
+        })
+        .filter_map(|t| {
+            Some((
+                t.get("imask").and_then(|v| v.as_i64()).unwrap_or(0),
+                string_field(t, "uuid")?,
+            ))
+        })
+        .collect();
+    children.sort_by_key(|(imask, _)| *imask);
+    children.into_iter().map(|(_, uuid)| uuid).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_recurrence_confirmation_cascades_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-recurrence-confirm").await else {
+        return;
+    };
+    let check = |context: &str| {
+        let real = golden.real_export(&[]);
+        let ours = golden.our_export(&[]);
+        assert_exports_match(&real, &ours, context);
+    };
+    let run_pair = |real_args: &[&str], our_args: &[&str], context: &str| {
+        let real = golden.real(real_args);
+        assert!(
+            real.status.success(),
+            "real {context} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&real.stdout),
+            String::from_utf8_lossy(&real.stderr)
+        );
+        let ours = golden.ours(our_args);
+        assert!(
+            ours.status.success(),
+            "ours {context} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        check(context);
+    };
+    let run_pair_input = |real_args: &[&str], our_args: &[&str], input: &str, context: &str| {
+        let real = golden.real_with_input(real_args, input);
+        assert!(
+            real.status.success(),
+            "real {context} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&real.stdout),
+            String::from_utf8_lossy(&real.stderr)
+        );
+        let ours = golden.ours_with_input(our_args, input);
+        assert!(
+            ours.status.success(),
+            "ours {context} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        check(context);
+    };
+
+    golden.both_add(&["Series", "recur:daily", "due:yesterday", "+base"]);
+    check("after add recurring");
+
+    let real_tasks = golden.real_export(&[]);
+    let our_tasks = golden.our_export(&[]);
+    let mut real_uuid0 = pending_uuid_for_imask(&real_tasks, 0);
+    let mut our_uuid0 = pending_uuid_for_imask(&our_tasks, 0);
+
+    run_pair(
+        &[
+            "rc.recurrence.confirmation=no",
+            &real_uuid0,
+            "modify",
+            "project:NoCascade",
+            "+no",
+        ],
+        &[
+            "rc.recurrence.confirmation=no",
+            &our_uuid0,
+            "modify",
+            "project:NoCascade",
+            "+no",
+        ],
+        "modify child without cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo no-cascade modify");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &[
+            "rc.recurrence.confirmation=yes",
+            &real_uuid0,
+            "modify",
+            "project:Cascade",
+            "+cascade",
+        ],
+        &[
+            "rc.recurrence.confirmation=yes",
+            &our_uuid0,
+            "modify",
+            "project:Cascade",
+            "+cascade",
+        ],
+        "modify child with cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo cascade modify");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &[
+            "rc.recurrence.confirmation=yes",
+            &real_uuid0,
+            "append",
+            "tail",
+        ],
+        &[
+            "rc.recurrence.confirmation=yes",
+            &our_uuid0,
+            "append",
+            "tail",
+        ],
+        "append with cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo cascade append");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &[
+            "rc.recurrence.confirmation=yes",
+            &real_uuid0,
+            "prepend",
+            "head",
+        ],
+        &[
+            "rc.recurrence.confirmation=yes",
+            &our_uuid0,
+            "prepend",
+            "head",
+        ],
+        "prepend with cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo cascade prepend");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &[
+            "rc.recurrence.confirmation=yes",
+            &real_uuid0,
+            "annotate",
+            "shared note",
+        ],
+        &[
+            "rc.recurrence.confirmation=yes",
+            &our_uuid0,
+            "annotate",
+            "shared note",
+        ],
+        "annotate with cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo cascade annotate");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &["rc.recurrence.confirmation=no", &real_uuid0, "delete"],
+        &["rc.recurrence.confirmation=no", &our_uuid0, "delete"],
+        "delete child without cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo no-cascade delete");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair(
+        &["rc.recurrence.confirmation=yes", &real_uuid0, "delete"],
+        &["rc.recurrence.confirmation=yes", &our_uuid0, "delete"],
+        "delete child with cascade",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo cascade delete");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair_input(
+        &[
+            "rc.recurrence.confirmation=prompt",
+            &real_uuid0,
+            "modify",
+            "project:PromptYes",
+        ],
+        &[
+            "rc.recurrence.confirmation=prompt",
+            &our_uuid0,
+            "modify",
+            "project:PromptYes",
+        ],
+        "yes\n",
+        "prompt yes modify",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo prompt yes modify");
+    real_uuid0 = pending_uuid_for_imask(&golden.real_export(&[]), 0);
+    our_uuid0 = pending_uuid_for_imask(&golden.our_export(&[]), 0);
+
+    run_pair_input(
+        &[
+            "rc.recurrence.confirmation=prompt",
+            &real_uuid0,
+            "append",
+            "declined",
+        ],
+        &[
+            "rc.recurrence.confirmation=prompt",
+            &our_uuid0,
+            "append",
+            "declined",
+        ],
+        "no\n",
+        "prompt no append",
+    );
+    golden.both_ok(&["undo"]);
+    check("after undo prompt no append");
+
+    // Purge workflow: delete template, fail while children are pending, then
+    // delete children and confirm purging the template and its children.
+    let real_template = recurring_template_uuid(&golden.real_export(&[]));
+    let our_template = recurring_template_uuid(&golden.our_export(&[]));
+    run_pair(
+        &["rc.recurrence.confirmation=no", &real_template, "delete"],
+        &["rc.recurrence.confirmation=no", &our_template, "delete"],
+        "delete template without cascade",
+    );
+
+    let real_pending = golden.real(&[&real_template, "purge"]);
+    let our_pending = golden.ours(&[&our_template, "purge"]);
+    assert!(!real_pending.status.success());
+    assert!(!our_pending.status.success());
+    let real_error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&real_pending.stdout),
+        String::from_utf8_lossy(&real_pending.stderr)
+    );
+    let our_error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&our_pending.stdout),
+        String::from_utf8_lossy(&our_pending.stderr)
+    );
+    assert!(
+        real_error.contains("is a recurrence template"),
+        "{real_error}"
+    );
+    assert!(
+        our_error.contains("is a recurrence template"),
+        "{our_error}"
+    );
+    assert!(
+        our_error.contains("must be deleted before it can be purged"),
+        "{our_error}"
+    );
+
+    let real_children = pending_children_for_template(&golden.real_export(&[]), &real_template);
+    let our_children = pending_children_for_template(&golden.our_export(&[]), &our_template);
+    assert_eq!(real_children.len(), our_children.len());
+    for (real_child, our_child) in real_children.iter().zip(our_children.iter()) {
+        run_pair(
+            &["rc.recurrence.confirmation=no", real_child, "delete"],
+            &["rc.recurrence.confirmation=no", our_child, "delete"],
+            "delete child for purge",
+        );
+    }
+
+    let real_purge = golden.real_with_input(
+        &["rc.recurrence.confirmation=prompt", &real_template, "purge"],
+        "yes\n",
+    );
+    let our_purge = golden.ours_with_input(
+        &["rc.recurrence.confirmation=prompt", &our_template, "purge"],
+        "yes\n",
+    );
+    assert!(
+        real_purge.status.success(),
+        "real purge failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&real_purge.stdout),
+        String::from_utf8_lossy(&real_purge.stderr)
+    );
+    assert!(
+        our_purge.status.success(),
+        "our purge failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&our_purge.stdout),
+        String::from_utf8_lossy(&our_purge.stderr)
+    );
+    check("after confirmed template purge");
 }

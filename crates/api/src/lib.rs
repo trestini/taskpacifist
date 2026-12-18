@@ -169,6 +169,8 @@ pub struct TaskModification {
     pub remove_depends: Option<Vec<String>>,
     pub add_annotations: Option<Vec<AnnotationInput>>,
     pub remove_annotations: Option<Vec<Annotation>>,
+    pub append_description: Option<String>,
+    pub prepend_description: Option<String>,
 }
 
 impl TaskModification {
@@ -215,6 +217,8 @@ impl TaskModification {
                 .as_ref()
                 .map(|v| v.is_empty())
                 .unwrap_or(true)
+            && self.append_description.is_none()
+            && self.prepend_description.is_none()
     }
 }
 

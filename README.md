@@ -155,9 +155,24 @@ instances with `parent`, `rtype` and `imask`, updating the template's `mask`
 (`-` pending, `+` completed, `X` deleted, `W` waiting). Materialization respects
 `recurrence`/`recurrence.limit`, `gc`, `until`, and periodic vs chained
 semantics; calendar months clamp to the last valid day. Expired `wait`
-timestamps are materialized as pending on reads. Mutating requests accept
-`Idempotency-Key`; successful responses are replayed with
-`Idempotent-Replayed: true`, and reusing a key with a different request
+timestamps are materialized as pending on reads.
+
+Recurring-series operations honor `recurrence.confirmation` (`prompt` by
+default, or `yes`/`no` and their boolean spellings) and per-request `rc.`
+overrides. Deleting, modifying, appending, prepending or annotating a
+recurrence child can cascade to pending siblings and the parent template;
+modifying a template cascades to active children; appending, prepending or
+annotating a template affects only the template. Purging a template is rejected
+while any child is not deleted, and confirmed purges remove deleted children
+together with the template. In the CLI, `prompt` asks interactively on stdin
+with Taskwarrior's wording (declining or reaching EOF leaves the series
+untouched); direct API calls can answer explicitly with the
+`X-Recurrence-Confirmation: yes|no` header. `TaskModification` also accepts
+`appendDescription` and `prependDescription` intent fields so cascades append or
+prepend independently to every affected task.
+
+Mutating requests accept `Idempotency-Key`; successful responses are replayed
+with `Idempotent-Replayed: true`, and reusing a key with a different request
 returns 422.
 
 Not yet implemented: Taskwarrior hooks, offline sync, and full interactive
@@ -190,7 +205,7 @@ cargo test --workspace
 `crates/cli/tests/golden.rs` contains golden compatibility tests that run both
 Taskpacifist and the real `task` 3.x binary in isolated environments and compare
 normalized exports, filters, counts, date expressions, modifications,
-annotations, dependencies, recurrence templates/masks/until/duplicates,
-configurable urgency and inheritance, start/stop, duplicate, complete, delete
-and undo.
+annotations, dependencies, recurrence templates/masks/until/duplicates and
+recurrence confirmation cascades, configurable urgency and inheritance,
+start/stop, duplicate, complete, delete and undo.
 If a Taskwarrior 3.x binary is not on `PATH`, those tests are skipped.

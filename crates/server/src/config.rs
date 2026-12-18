@@ -382,12 +382,29 @@ pub fn urgency_config(values: &BTreeMap<String, String>) -> UrgencyConfig {
     config
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecurrenceConfirmation {
+    Prompt,
+    Yes,
+    No,
+}
+
+impl RecurrenceConfirmation {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "y" => Self::Yes,
+            "0" | "false" | "no" | "off" | "n" => Self::No,
+            _ => Self::Prompt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RecurrenceSettings {
     pub enabled: bool,
     pub gc: bool,
     pub limit: i64,
-    pub confirmation: bool,
+    pub confirmation: RecurrenceConfirmation,
 }
 
 pub fn search_case_sensitive(values: &BTreeMap<String, String>) -> bool {
@@ -413,8 +430,8 @@ pub fn recurrence_settings(values: &BTreeMap<String, String>) -> RecurrenceSetti
         .and_then(|v| v.trim().parse::<i64>().ok())
         .unwrap_or(1);
     let confirmation = get("recurrence.confirmation")
-        .map(parse_config_bool)
-        .unwrap_or(false);
+        .map(RecurrenceConfirmation::parse)
+        .unwrap_or(RecurrenceConfirmation::Prompt);
     RecurrenceSettings {
         enabled,
         gc,

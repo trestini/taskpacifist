@@ -358,6 +358,7 @@ paths:
         `errors`.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/RecurrenceConfirmation'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -415,6 +416,7 @@ paths:
       description: Equivalent to `task <id> modify`. Uses an explicit modification document so tag, dependency and annotation changes are expressed as intent rather than whole-array replacement. `If-Match` is required.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/RecurrenceConfirmation'
         - $ref: '#/components/parameters/IfMatchRequired'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -449,9 +451,10 @@ paths:
       tags: [Tasks]
       operationId: deleteTask
       summary: Delete a task
-      description: Equivalent to `task <id> delete`. Marks the task status as deleted, keeping it recoverable through undo. Use `POST /tasks/{id}/purge` for permanent removal.
+      description: Equivalent to `task <id> delete`. Marks the task status as deleted, keeping it recoverable through undo. Use `POST /tasks/{id}/purge` for permanent removal. For recurring tasks, confirmation may cascade deletion to pending siblings and the parent template.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/RecurrenceConfirmation'
         - $ref: '#/components/parameters/IfMatchRequired'
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -587,9 +590,10 @@ paths:
       tags: [Tasks, Actions]
       operationId: purgeTask
       summary: Permanently remove a task
-      description: Equivalent to `task <id> purge`. Removes the task and its annotations permanently. Requires `If-Match`.
+      description: Equivalent to `task <id> purge`. Removes the task and its annotations permanently. Requires `If-Match`. A recurrence template with non-deleted children is rejected; purging deleted children requires `recurrence.confirmation` or `X-Recurrence-Confirmation: yes`.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/RecurrenceConfirmation'
         - $ref: '#/components/parameters/IfMatchRequired'
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -611,9 +615,10 @@ paths:
       tags: [Tasks, Actions]
       operationId: annotateTask
       summary: Add an annotation
-      description: Equivalent to `task <id> annotate <text>`. Appends an annotation with the current time unless `entry` is supplied.
+      description: Equivalent to `task <id> annotate <text>`. Appends an annotation with the current time unless `entry` is supplied. For recurrence children, confirmation may cascade the annotation to pending siblings and the parent template.
       parameters:
         - $ref: '#/components/parameters/RcOverride'
+        - $ref: '#/components/parameters/RecurrenceConfirmation'
         - $ref: '#/components/parameters/IfMatchOptional'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1176,6 +1181,21 @@ components:
         type: string
         minLength: 1
         maxLength: 255
+    RecurrenceConfirmation:
+      name: X-Recurrence-Confirmation
+      in: header
+      required: false
+      description: |
+        Per-request answer to Taskwarrior's recurrence confirmation prompt for
+        mutating a recurring series. `yes` cascades the operation to pending
+        siblings and the parent template (or, for purge, deleted children of a
+        template); `no` applies the operation only to the selected task. When
+        omitted, `recurrence.confirmation` from the effective configuration
+        (including `rc` overrides) is used; `prompt` behaves like `no` for
+        direct API calls.
+      schema:
+        type: string
+        enum: [yes, no, prompt]
     TimeZoneHeader:
       name: X-Time-Zone
       in: header
@@ -1587,6 +1607,12 @@ components:
           description: Exact annotations (entry and description) to remove.
           items:
             $ref: '#/components/schemas/Annotation'
+        appendDescription:
+          type: string
+          description: Text appended to the task description with a separating space (applied per task across recurrence cascades).
+        prependDescription:
+          type: string
+          description: Text prepended to the task description with a separating space (applied per task across recurrence cascades).
 
     Filter:
       description: Taskwarrior filter string or structured expression. Both forms have identical semantics and are evaluated server-side, including virtual tags and attribute modifiers.

@@ -588,6 +588,546 @@ async fn recurrence_templates_children_masks_and_undo() {
     assert_eq!(json_body(&body)["mask"], "-");
 }
 
+async fn fetch_task_with_etag(app: &Router, uuid: &str) -> (Value, String) {
+    let (status, headers, body) = send(app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let etag = headers
+        .get("etag")
+        .expect("etag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    (json_body(&body), etag)
+}
+
+#[tokio::test]
+async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
+    let app = test_app().await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({
+            "description": "Recurring series",
+            "recur": "daily",
+            "due": "yesterday",
+            "tags": ["base"]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let template = json_body(&body);
+    let template_uuid = template["uuid"].as_str().unwrap().to_string();
+
+    let (status, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": "+CHILD", "sort": "id+"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let children = json_body(&body)["tasks"].as_array().unwrap().clone();
+    assert!(
+        children.len() >= 2,
+        "expected at least two active recurrence children: {children:?}"
+    );
+    let child0 = children[0]["uuid"].as_str().unwrap().to_string();
+    let child1 = children[1]["uuid"].as_str().unwrap().to_string();
+    let template_mask = fetch_task_with_etag(&app, &template_uuid).await.0["mask"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mask_len = template_mask.chars().count();
+    assert_eq!(mask_len, children.len());
+    assert!(template_mask.chars().all(|c| c == '-'));
+
+    // Default prompt mode without explicit confirmation deletes only the child.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let (status, _, body) = send(
+        &app,
+        "DELETE",
+        &format!("/v1/tasks/{child0}"),
+        None,
+        &[("if-match", &etag0)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "deleted"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child1).await.0["status"],
+        "pending"
+    );
+    let template_now = fetch_task_with_etag(&app, &template_uuid).await.0;
+    assert_eq!(template_now["status"], "recurring");
+    let mut expected_mask = template_mask.clone();
+    expected_mask.replace_range(0..1, "X");
+    assert_eq!(template_now["mask"], expected_mask);
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "pending"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &template_uuid).await.0["mask"],
+        template_mask
+    );
+
+    // Confirming through the request header cascades to siblings and template.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let (status, _, body) = send(
+        &app,
+        "DELETE",
+        &format!("/v1/tasks/{child0}"),
+        None,
+        &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "deleted"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child1).await.0["status"],
+        "deleted"
+    );
+    let template_now = fetch_task_with_etag(&app, &template_uuid).await.0;
+    assert_eq!(template_now["status"], "deleted");
+    assert_eq!(template_now["mask"], "X".repeat(mask_len));
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "pending"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child1).await.0["status"],
+        "pending"
+    );
+    let template_now = fetch_task_with_etag(&app, &template_uuid).await.0;
+    assert_eq!(template_now["status"], "recurring");
+    assert_eq!(template_now["mask"], template_mask);
+
+    // Modify without confirmation only changes the selected child.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let modification = json!({
+        "set": {"project": "Series"},
+        "addTags": ["cascade"]
+    });
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{child0}"),
+        Some(modification.clone()),
+        &[("if-match", &etag0)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["project"],
+        "Series"
+    );
+    assert!(
+        fetch_task_with_etag(&app, &child1)
+            .await
+            .0
+            .get("project")
+            .is_none()
+    );
+    assert!(
+        fetch_task_with_etag(&app, &template_uuid)
+            .await
+            .0
+            .get("project")
+            .is_none()
+    );
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Confirming through rc override cascades to siblings and parent template.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{child0}?rc=recurrence.confirmation=yes"),
+        Some(modification),
+        &[("if-match", &etag0)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    for uuid in [&child0, &child1, &template_uuid] {
+        let task = fetch_task_with_etag(&app, uuid).await.0;
+        assert_eq!(task["project"], "Series", "{uuid}");
+        assert!(task["tags"].as_array().unwrap().contains(&json!("cascade")));
+    }
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Append and prepend apply independently per task across the series.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{child0}"),
+        Some(json!({"appendDescription": "tail"})),
+        &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    for uuid in [&child0, &child1, &template_uuid] {
+        assert_eq!(
+            fetch_task_with_etag(&app, uuid).await.0["description"],
+            "Recurring series tail"
+        );
+    }
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Appending to a template updates only the template, matching Taskwarrior.
+    let (_, etag_template) = fetch_task_with_etag(&app, &template_uuid).await;
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{template_uuid}"),
+        Some(json!({"appendDescription": "future"})),
+        &[
+            ("if-match", &etag_template),
+            ("x-recurrence-confirmation", "yes"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &template_uuid).await.0["description"],
+        "Recurring series future"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["description"],
+        "Recurring series"
+    );
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Modifying the template cascades to active children.
+    let (_, etag_template) = fetch_task_with_etag(&app, &template_uuid).await;
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{template_uuid}"),
+        Some(json!({"addTags": ["propagated"]})),
+        &[
+            ("if-match", &etag_template),
+            ("x-recurrence-confirmation", "yes"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    for uuid in [&child0, &child1, &template_uuid] {
+        assert!(
+            fetch_task_with_etag(&app, uuid).await.0["tags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("propagated")),
+            "{uuid}"
+        );
+    }
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Annotating a child cascades to siblings and template when confirmed.
+    let (_, etag0) = fetch_task_with_etag(&app, &child0).await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{child0}/annotations"),
+        Some(json!({"description": "series note"})),
+        &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    for uuid in [&child0, &child1, &template_uuid] {
+        let task = fetch_task_with_etag(&app, uuid).await.0;
+        let annotations = task["annotations"].as_array().unwrap();
+        assert_eq!(annotations.len(), 1, "{uuid}");
+        assert_eq!(annotations[0]["description"], "series note");
+    }
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Purging a template with any non-deleted child is rejected.
+    let (_, etag_template) = fetch_task_with_etag(&app, &template_uuid).await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{template_uuid}/purge"),
+        None,
+        &[
+            ("if-match", &etag_template),
+            ("x-recurrence-confirmation", "yes"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let error = json_body(&body);
+    let detail = error["detail"].as_str().unwrap();
+    assert!(detail.contains("is a recurrence template"), "{detail}");
+    assert!(
+        detail.contains("must be deleted before it can be purged"),
+        "{detail}"
+    );
+
+    // Delete every child without cascading, then verify purge confirmation semantics.
+    for uuid in &children {
+        let uuid = uuid["uuid"].as_str().unwrap();
+        let (_, etag) = fetch_task_with_etag(&app, uuid).await;
+        let (status, _, body) = send(
+            &app,
+            "DELETE",
+            &format!("/v1/tasks/{uuid}"),
+            None,
+            &[("if-match", &etag), ("x-recurrence-confirmation", "no")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    let (_, etag_template) = fetch_task_with_etag(&app, &template_uuid).await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{template_uuid}/purge"),
+        None,
+        &[
+            ("if-match", &etag_template),
+            ("x-recurrence-confirmation", "no"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(json_body(&body)["detail"], "Purge operation aborted.");
+    assert_eq!(
+        fetch_task_with_etag(&app, &template_uuid).await.0["status"],
+        "recurring"
+    );
+
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{template_uuid}/purge"),
+        None,
+        &[
+            ("if-match", &etag_template),
+            ("x-recurrence-confirmation", "yes"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    for uuid in &children {
+        let (status, _, _) = send(
+            &app,
+            "GET",
+            &format!("/v1/tasks/{}", uuid["uuid"].as_str().unwrap()),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _, _) = send(
+        &app,
+        "GET",
+        &format!("/v1/tasks/{template_uuid}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let reverted = json_body(&body);
+    assert_eq!(reverted["reverted"]["command"], "purge");
+    assert_eq!(
+        fetch_task_with_etag(&app, &template_uuid).await.0["status"],
+        "recurring"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "deleted"
+    );
+}
+
+#[tokio::test]
+async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
+    let app = test_app().await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({
+            "description": "Bulk recurring",
+            "recur": "daily",
+            "due": "yesterday"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let template_uuid = json_body(&body)["uuid"].as_str().unwrap().to_string();
+    let (status, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": "+CHILD", "sort": "id+"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let children = json_body(&body)["tasks"].as_array().unwrap().clone();
+    assert!(children.len() >= 2, "expected children: {children:?}");
+    let child0 = children[0]["uuid"].as_str().unwrap().to_string();
+    let child1 = children[1]["uuid"].as_str().unwrap().to_string();
+
+    // Appending in bulk to every child must append exactly once per task.
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks/actions?rc=recurrence.confirmation%3Dyes",
+        Some(json!({
+            "filter": "+CHILD",
+            "action": "modify",
+            "modification": {"appendDescription": "bulk"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let result = json_body(&body);
+    assert_eq!(result["matched"], children.len() as i64);
+    assert_eq!(result["applied"], children.len() as i64);
+    for uuid in [&child0, &child1, &template_uuid] {
+        assert_eq!(
+            fetch_task_with_etag(&app, uuid).await.0["description"],
+            "Bulk recurring bulk",
+            "{uuid}"
+        );
+    }
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Deleting all children in one bulk action cascades once and skips tasks
+    // already removed by the first cascade.
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks/actions",
+        Some(json!({"filter": "+CHILD", "action": "delete"})),
+        &[("x-recurrence-confirmation", "yes")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let result = json_body(&body);
+    assert_eq!(result["matched"], children.len() as i64);
+    assert_eq!(result["applied"], children.len() as i64);
+    assert!(
+        result["errors"]
+            .as_array()
+            .is_none_or(|errors| errors.is_empty())
+    );
+    for uuid in [&child0, &child1, &template_uuid] {
+        assert_eq!(
+            fetch_task_with_etag(&app, uuid).await.0["status"],
+            "deleted",
+            "{uuid}"
+        );
+    }
+
+    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        fetch_task_with_etag(&app, &child0).await.0["status"],
+        "pending"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &child1).await.0["status"],
+        "pending"
+    );
+    assert_eq!(
+        fetch_task_with_etag(&app, &template_uuid).await.0["status"],
+        "recurring"
+    );
+
+    // Persistent configuration enables cascade without a header or rc override.
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        "/v1/config",
+        Some(json!({"set": {"recurrence.confirmation": "yes"}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/v1/tasks/{child0}"),
+        Some(json!({"addTags": ["configured"]})),
+        &[("if-match", &fetch_task_with_etag(&app, &child0).await.1)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    for uuid in [&child0, &child1, &template_uuid] {
+        assert!(
+            fetch_task_with_etag(&app, uuid).await.0["tags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("configured")),
+            "{uuid}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn bulk_actions_are_atomic_by_default_and_report_partial_errors() {
     let app = test_app().await;

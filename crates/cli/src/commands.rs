@@ -34,6 +34,105 @@ fn confirmation_disabled(rc: &[(String, String)]) -> bool {
     })
 }
 
+const RECURRENCE_DELETE_QUESTION: &str =
+    "This is a recurring task.  Do you want to delete all pending recurrences of this same task?";
+const RECURRENCE_MODIFY_QUESTION: &str =
+    "This is a recurring task.  Do you want to modify all pending recurrences of this same task?";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecurrenceMode {
+    Prompt,
+    Yes,
+    No,
+}
+
+fn recurrence_mode_from_config(config: &Config) -> RecurrenceMode {
+    match config
+        .values
+        .get("recurrence.confirmation")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on" | "y") => RecurrenceMode::Yes,
+        Some("0" | "false" | "no" | "off" | "n") => RecurrenceMode::No,
+        _ => RecurrenceMode::Prompt,
+    }
+}
+
+async fn recurrence_mode(
+    client: &ApiClient,
+    rc: &[(&str, String)],
+) -> Result<RecurrenceMode, CliError> {
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    Ok(recurrence_mode_from_config(&config))
+}
+
+fn task_is_template(task: &Task) -> bool {
+    task.mask.is_some()
+        || task.status == Status::Recurring
+        || (task.parent.is_none() && task.recur.is_some())
+}
+
+fn task_is_active(task: &Task) -> bool {
+    !matches!(task.status, Status::Completed | Status::Deleted)
+}
+
+async fn active_child_parents(
+    client: &ApiClient,
+    rc: &[(&str, String)],
+    tasks: &[Task],
+) -> Result<std::collections::HashSet<String>, CliError> {
+    if !tasks.iter().any(task_is_template) {
+        return Ok(std::collections::HashSet::new());
+    }
+    let all = fetch_all_tasks(client, rc).await?;
+    Ok(all
+        .iter()
+        .filter(|task| task_is_active(task))
+        .filter_map(|task| task.parent.clone())
+        .collect())
+}
+
+fn confirm_yes_no(question: &str) -> Result<bool, CliError> {
+    print!("{question} (yes/no) ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    let read = std::io::stdin().read_line(&mut answer)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes" | "true" | "1" | "on"))
+}
+
+fn recurrence_decision(
+    mode: RecurrenceMode,
+    should_ask: bool,
+    question: &str,
+) -> Result<bool, CliError> {
+    match mode {
+        RecurrenceMode::Yes => Ok(true),
+        RecurrenceMode::No => Ok(false),
+        RecurrenceMode::Prompt => {
+            if should_ask {
+                confirm_yes_no(question)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn headers_with_recurrence(task: &Task, decision: bool) -> Vec<(&'static str, String)> {
+    vec![
+        ("if-match", etag(task)),
+        (
+            "x-recurrence-confirmation",
+            if decision { "yes" } else { "no" }.to_string(),
+        ),
+    ]
+}
+
 fn task_count_phrase(count: usize) -> String {
     if count == 1 {
         "1 task".to_string()
@@ -463,9 +562,18 @@ async fn modify(
 ) -> Result<(), CliError> {
     let modification = modification_value(parsed)?;
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
+    let mode = recurrence_mode(client, rc).await?;
+    let active_parents = if mode == RecurrenceMode::Prompt {
+        active_child_parents(client, rc, &tasks).await?
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut count = 0usize;
     for task in &tasks {
-        let headers = vec![("if-match", etag(task))];
+        let should_ask = task.parent.is_some()
+            || (task_is_template(task) && active_parents.contains(&task.uuid));
+        let decision = recurrence_decision(mode, should_ask, RECURRENCE_MODIFY_QUESTION)?;
+        let headers = headers_with_recurrence(task, decision);
         client
             .request_json::<Task>(
                 "PATCH",
@@ -528,8 +636,17 @@ async fn delete(
             return Ok(());
         }
     }
+    let mode = recurrence_mode(client, rc).await?;
+    let active_parents = if mode == RecurrenceMode::Prompt {
+        active_child_parents(client, rc, &tasks).await?
+    } else {
+        std::collections::HashSet::new()
+    };
     for task in &tasks {
-        let headers = vec![("if-match", etag(task))];
+        let should_ask = task.parent.is_some()
+            || (task_is_template(task) && active_parents.contains(&task.uuid));
+        let decision = recurrence_decision(mode, should_ask, RECURRENCE_DELETE_QUESTION)?;
+        let headers = headers_with_recurrence(task, decision);
         let _: (Task, _) = client
             .request_json(
                 "DELETE",
@@ -582,9 +699,15 @@ async fn annotate(
         return Err(CliError::new("annotation text is required"));
     }
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
+    let mode = recurrence_mode(client, rc).await?;
     let body = json!({"addAnnotations": [{"description": text}]});
     for task in &tasks {
-        let headers = vec![("if-match", etag(task))];
+        let decision = recurrence_decision(
+            mode,
+            task.parent.is_some(),
+            "This is a recurring task.  Do you want to annotate all pending recurrences of this same task?",
+        )?;
+        let headers = headers_with_recurrence(task, decision);
         let _: (Task, _) = client
             .request_json(
                 "PATCH",
@@ -931,8 +1054,53 @@ async fn purge(
             return Ok(());
         }
     }
+    let mode = recurrence_mode(client, rc).await?;
+    let all_tasks = if tasks.iter().any(task_is_template) {
+        Some(fetch_all_tasks(client, rc).await?)
+    } else {
+        None
+    };
     for task in &tasks {
-        let headers = vec![("if-match", etag(task))];
+        let mut decision = mode == RecurrenceMode::Yes;
+        if task_is_template(task) {
+            let children: Vec<&Task> = all_tasks
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|candidate| candidate.parent.as_deref() == Some(task.uuid.as_str()))
+                .collect();
+            if let Some(child) = children
+                .iter()
+                .find(|child| child.status != Status::Deleted)
+            {
+                let child_identifier = if child.id > 0 {
+                    child.id.to_string()
+                } else {
+                    child.uuid.clone()
+                };
+                return Err(CliError::new(format!(
+                    "Task '{}' is a recurrence template. Its child task {} must be deleted before it can be purged.",
+                    task.description, child_identifier
+                )));
+            }
+            if !children.is_empty() {
+                if mode == RecurrenceMode::No {
+                    return Err(CliError::new("Purge operation aborted."));
+                }
+                if mode == RecurrenceMode::Prompt {
+                    let question = format!(
+                        "Task '{}' is a recurrence template. All its {} deleted children tasks will be purged as well. Continue?",
+                        task.description,
+                        children.len()
+                    );
+                    if !confirm_yes_no(&question)? {
+                        return Err(CliError::new("Purge operation aborted."));
+                    }
+                    decision = true;
+                }
+            }
+        }
+        let headers = headers_with_recurrence(task, decision);
         client
             .request(
                 "POST",
@@ -2006,8 +2174,14 @@ async fn append_prepend(
         return Err(CliError::new("text is required"));
     }
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
+    let mode = recurrence_mode(client, rc).await?;
     let verb = if prepend { "Prepending" } else { "Appending" };
     let past = if prepend { "Prepended" } else { "Appended" };
+    let question = if prepend {
+        "This is a recurring task.  Do you want to prepend to all pending recurrences of this same task?"
+    } else {
+        "This is a recurring task.  Do you want to append to all pending recurrences of this same task?"
+    };
     let mut count = 0usize;
     for task in &tasks {
         let new_description = if prepend {
@@ -2015,8 +2189,13 @@ async fn append_prepend(
         } else {
             format!("{} {}", task.description, text)
         };
-        let body = json!({"set": {"description": new_description}});
-        let headers = vec![("if-match", etag(task))];
+        let body = if prepend {
+            json!({"prependDescription": text})
+        } else {
+            json!({"appendDescription": text})
+        };
+        let decision = recurrence_decision(mode, task.parent.is_some(), question)?;
+        let headers = headers_with_recurrence(task, decision);
         let _: (Task, _) = client
             .request_json(
                 "PATCH",

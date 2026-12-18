@@ -30,8 +30,9 @@ use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
-    ConfigSnapshot, apply_overrides, load_effective_config, parse_rc_overrides,
-    patch_config as patch_config_db, search_case_sensitive, urgency_config,
+    ConfigSnapshot, RecurrenceConfirmation, apply_overrides, load_effective_config,
+    parse_rc_overrides, patch_config as patch_config_db, recurrence_settings,
+    search_case_sensitive, urgency_config,
 };
 use crate::db;
 use crate::error::ApiError;
@@ -264,8 +265,7 @@ async fn load_config_and_ctx(
     rc_pairs: &[(String, String)],
 ) -> Result<(ConfigSnapshot, TimeContext), ApiError> {
     let mut snapshot = load_effective_config(conn, profile).await?;
-    let overrides = parse_rc_overrides(rc_pairs);
-    apply_overrides(&mut snapshot.values, &overrides);
+    apply_overrides(&mut snapshot.values, rc_pairs);
     let ctx = state.time_context(headers, config_timezone(&snapshot.values))?;
     Ok((snapshot, ctx))
 }
@@ -940,6 +940,35 @@ fn apply_modification(
         task.depends.retain(|d| !resolved.contains(d));
     }
 
+    if let Some(text) = &modification.append_description {
+        if text.trim().is_empty() {
+            return Err(ApiError::validation_field(
+                "appendDescription",
+                "invalid_description",
+                "appended text must not be empty",
+            ));
+        }
+        if task.description.is_empty() {
+            task.description = text.trim().to_string();
+        } else {
+            task.description = format!("{} {}", task.description, text.trim());
+        }
+    }
+    if let Some(text) = &modification.prepend_description {
+        if text.trim().is_empty() {
+            return Err(ApiError::validation_field(
+                "prependDescription",
+                "invalid_description",
+                "prepended text must not be empty",
+            ));
+        }
+        if task.description.is_empty() {
+            task.description = text.trim().to_string();
+        } else {
+            task.description = format!("{} {}", text.trim(), task.description);
+        }
+    }
+
     if let Some(annotations) = &modification.add_annotations {
         for ann in annotations {
             if ann.description.trim().is_empty() {
@@ -973,6 +1002,347 @@ fn apply_modification(
     Ok(())
 }
 
+fn recurrence_cascade_enabled(headers: &HeaderMap, values: &BTreeMap<String, String>) -> bool {
+    if let Some(raw) = headers
+        .get("x-recurrence-confirmation")
+        .and_then(|value| value.to_str().ok())
+    {
+        match RecurrenceConfirmation::parse(raw) {
+            RecurrenceConfirmation::Yes => return true,
+            RecurrenceConfirmation::No => return false,
+            RecurrenceConfirmation::Prompt => {}
+        }
+    }
+    recurrence_settings(values).confirmation == RecurrenceConfirmation::Yes
+}
+
+fn recurrence_task_active(status: TaskStatus) -> bool {
+    !matches!(status, TaskStatus::Completed | TaskStatus::Deleted)
+}
+
+fn modification_has_regular_changes(modification: &TaskModification) -> bool {
+    let set_present = modification
+        .set
+        .as_ref()
+        .map(|s| {
+            s.description.is_some()
+                || s.project.is_some()
+                || s.priority.is_some()
+                || s.due.is_some()
+                || s.scheduled.is_some()
+                || s.wait.is_some()
+                || s.until.is_some()
+                || s.recur.is_some()
+                || s.rtype.is_some()
+                || s.udas.is_some()
+        })
+        .unwrap_or(false);
+    set_present
+        || modification
+            .unset
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        || modification
+            .add_tags
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        || modification
+            .remove_tags
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        || modification
+            .add_depends
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        || modification
+            .remove_depends
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+}
+
+fn modification_is_denotate_only(modification: &TaskModification) -> bool {
+    !modification_has_regular_changes(modification)
+        && modification.append_description.is_none()
+        && modification.prepend_description.is_none()
+        && modification
+            .add_annotations
+            .as_ref()
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+        && modification
+            .remove_annotations
+            .as_ref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+}
+
+async fn delete_task_record(
+    conn: &Connection,
+    profile: &str,
+    all: &mut [DomainTask],
+    idx: usize,
+    now: &str,
+    snapshots: &mut Vec<DomainTask>,
+) -> Result<bool, ApiError> {
+    let original = all[idx].clone();
+    if original.status == TaskStatus::Deleted {
+        return Ok(false);
+    }
+    let mut task = original.clone();
+    task.status = TaskStatus::Deleted;
+    if task.end.is_none() {
+        task.end = Some(now.to_string());
+    }
+    task.modified = now.to_string();
+    task.revision += 1;
+    db::update_task(conn, profile, &task).await?;
+    all[idx] = task.clone();
+    push_unique_snapshot(snapshots, original);
+    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now).await? {
+        push_unique_snapshot(snapshots, old_parent);
+    }
+    Ok(true)
+}
+
+async fn delete_task_with_cascade(
+    conn: &Connection,
+    profile: &str,
+    all: &mut Vec<DomainTask>,
+    idx: usize,
+    cascade: bool,
+    now: &str,
+    snapshots: &mut Vec<DomainTask>,
+    touched: &mut HashSet<Uuid>,
+) -> Result<DomainTask, ApiError> {
+    let original = all[idx].clone();
+    let uuid = original.uuid;
+    delete_task_record(conn, profile, all, idx, now, snapshots).await?;
+    if cascade {
+        if let Some(parent_uuid) = original.parent {
+            let sibling_uuids: Vec<Uuid> = all
+                .iter()
+                .filter(|t| {
+                    t.uuid != uuid
+                        && t.parent == Some(parent_uuid)
+                        && recurrence_task_active(t.status)
+                })
+                .map(|t| t.uuid)
+                .collect();
+            for sibling_uuid in sibling_uuids {
+                if let Some(sibling_idx) = all.iter().position(|t| t.uuid == sibling_uuid)
+                    && recurrence_task_active(all[sibling_idx].status)
+                {
+                    touched.insert(sibling_uuid);
+                    delete_task_record(conn, profile, all, sibling_idx, now, snapshots).await?;
+                }
+            }
+            if let Some(parent_idx) = all.iter().position(|t| t.uuid == parent_uuid)
+                && all[parent_idx].status != TaskStatus::Deleted
+            {
+                touched.insert(parent_uuid);
+                delete_task_record(conn, profile, all, parent_idx, now, snapshots).await?;
+            }
+        } else if original.status == TaskStatus::Recurring {
+            let child_uuids: Vec<Uuid> = all
+                .iter()
+                .filter(|t| t.parent == Some(uuid) && recurrence_task_active(t.status))
+                .map(|t| t.uuid)
+                .collect();
+            for child_uuid in child_uuids {
+                if let Some(child_idx) = all.iter().position(|t| t.uuid == child_uuid)
+                    && recurrence_task_active(all[child_idx].status)
+                {
+                    touched.insert(child_uuid);
+                    delete_task_record(conn, profile, all, child_idx, now, snapshots).await?;
+                }
+            }
+        }
+    }
+    Ok(all[idx].clone())
+}
+
+async fn apply_modification_record(
+    conn: &Connection,
+    profile: &str,
+    all: &mut Vec<DomainTask>,
+    idx: usize,
+    modification: &TaskModification,
+    ctx: &TimeContext,
+    now: &str,
+    snapshots: &mut Vec<DomainTask>,
+) -> Result<(), ApiError> {
+    let original = all[idx].clone();
+    let mut task = original.clone();
+    apply_modification(&mut task, modification, all, ctx)?;
+    task.modified = now.to_string();
+    task.revision += 1;
+    db::update_task(conn, profile, &task).await?;
+    all[idx] = task.clone();
+    push_unique_snapshot(snapshots, original);
+    if let Some((old_parent, _)) = update_parent_mask(conn, profile, all, &task, now).await? {
+        push_unique_snapshot(snapshots, old_parent);
+    }
+    Ok(())
+}
+
+async fn modify_task_with_cascade(
+    conn: &Connection,
+    profile: &str,
+    all: &mut Vec<DomainTask>,
+    idx: usize,
+    modification: &TaskModification,
+    cascade: bool,
+    ctx: &TimeContext,
+    now: &str,
+    snapshots: &mut Vec<DomainTask>,
+    touched: &mut HashSet<Uuid>,
+) -> Result<DomainTask, ApiError> {
+    let original = all[idx].clone();
+    let uuid = original.uuid;
+    apply_modification_record(conn, profile, all, idx, modification, ctx, now, snapshots).await?;
+    if cascade {
+        if let Some(parent_uuid) = original.parent {
+            if !modification_is_denotate_only(modification) {
+                let sibling_uuids: Vec<Uuid> = all
+                    .iter()
+                    .filter(|t| {
+                        t.uuid != uuid
+                            && t.parent == Some(parent_uuid)
+                            && recurrence_task_active(t.status)
+                    })
+                    .map(|t| t.uuid)
+                    .collect();
+                for sibling_uuid in sibling_uuids {
+                    if let Some(sibling_idx) = all.iter().position(|t| t.uuid == sibling_uuid)
+                        && recurrence_task_active(all[sibling_idx].status)
+                    {
+                        touched.insert(sibling_uuid);
+                        apply_modification_record(
+                            conn,
+                            profile,
+                            all,
+                            sibling_idx,
+                            modification,
+                            ctx,
+                            now,
+                            snapshots,
+                        )
+                        .await?;
+                    }
+                }
+                if let Some(parent_idx) = all.iter().position(|t| t.uuid == parent_uuid) {
+                    touched.insert(parent_uuid);
+                    apply_modification_record(
+                        conn,
+                        profile,
+                        all,
+                        parent_idx,
+                        modification,
+                        ctx,
+                        now,
+                        snapshots,
+                    )
+                    .await?;
+                }
+            }
+        } else if original.status == TaskStatus::Recurring
+            && modification_has_regular_changes(modification)
+        {
+            let child_uuids: Vec<Uuid> = all
+                .iter()
+                .filter(|t| t.parent == Some(uuid) && recurrence_task_active(t.status))
+                .map(|t| t.uuid)
+                .collect();
+            for child_uuid in child_uuids {
+                if let Some(child_idx) = all.iter().position(|t| t.uuid == child_uuid)
+                    && recurrence_task_active(all[child_idx].status)
+                {
+                    touched.insert(child_uuid);
+                    apply_modification_record(
+                        conn,
+                        profile,
+                        all,
+                        child_idx,
+                        modification,
+                        ctx,
+                        now,
+                        snapshots,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    Ok(all[idx].clone())
+}
+
+fn is_recurrence_template(task: &DomainTask) -> bool {
+    task.mask.is_some()
+        || task.status == TaskStatus::Recurring
+        || (task.parent.is_none() && task.recur.is_some())
+}
+
+async fn purge_task_with_cascade(
+    conn: &Connection,
+    profile: &str,
+    all: &mut Vec<DomainTask>,
+    idx: usize,
+    cascade: bool,
+    snapshots: &mut Vec<DomainTask>,
+    touched: &mut HashSet<Uuid>,
+) -> Result<(), ApiError> {
+    let task = all[idx].clone();
+    let mut purge_uuids = vec![task.uuid];
+    if is_recurrence_template(&task) {
+        let children: Vec<DomainTask> = all
+            .iter()
+            .filter(|t| t.parent == Some(task.uuid))
+            .cloned()
+            .collect();
+        if let Some(child) = children.iter().find(|c| c.status != TaskStatus::Deleted) {
+            let identifier = if child.id > 0 {
+                child.id.to_string()
+            } else {
+                child.uuid.to_string()
+            };
+            return Err(ApiError::conflict(
+                "recurrence_children_not_deleted",
+                format!(
+                    "Task '{}' is a recurrence template. Its child task {} must be deleted before it can be purged.",
+                    task.description, identifier
+                ),
+            ));
+        }
+        if !children.is_empty() {
+            if !cascade {
+                return Err(ApiError::conflict(
+                    "purge_aborted",
+                    "Purge operation aborted.",
+                ));
+            }
+            for child in &children {
+                purge_uuids.push(child.uuid);
+                touched.insert(child.uuid);
+            }
+        }
+    }
+    for uuid in purge_uuids {
+        let Some(current_idx) = all.iter().position(|t| t.uuid == uuid) else {
+            continue;
+        };
+        let snapshot = all[current_idx].clone();
+        db::purge_task(conn, profile, uuid).await?;
+        all.remove(current_idx);
+        push_unique_snapshot(snapshots, snapshot);
+    }
+    Ok(())
+}
+
 async fn patch_task(
     State(state): State<crate::state::AppState>,
     Path(identifier): Path<String>,
@@ -994,27 +1364,31 @@ async fn patch_task(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
         let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let snapshot = all[idx].clone();
-        let mut task = snapshot.clone();
-        let etag = task_etag(&task);
+        let etag = task_etag(&snapshot);
         check_if_match(&headers, &etag, true)?;
-        apply_modification(&mut task, &modification, &all, &ctx)?;
         let now = format_utc(ctx.now);
-        task.modified = now.clone();
-        task.revision += 1;
-        db::update_task(conn, &profile, &task).await?;
-        all[idx] = task.clone();
-        let mut snapshots = vec![snapshot];
-        if let Some((old_parent, _)) =
-            update_parent_mask(conn, &profile, &mut all, &task, &now).await?
-        {
-            push_unique_snapshot(&mut snapshots, old_parent);
-        }
+        let mut snapshots = Vec::new();
+        let mut touched = HashSet::new();
+        let task = modify_task_with_cascade(
+            conn,
+            &profile,
+            &mut all,
+            idx,
+            &modification,
+            cascade,
+            &ctx,
+            &now,
+            &mut snapshots,
+            &mut touched,
+        )
+        .await?;
         record_undo(conn, &profile, "modify", &ctx, &snapshots, &[]).await?;
         Ok(task)
     }
@@ -1057,34 +1431,35 @@ async fn delete_task(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
         let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let snapshot = all[idx].clone();
-        let mut task = snapshot.clone();
-        let etag = task_etag(&task);
+        let etag = task_etag(&snapshot);
         check_if_match(&headers, &etag, true)?;
-        if task.status == TaskStatus::Deleted {
+        if snapshot.status == TaskStatus::Deleted {
             return Err(ApiError::conflict(
                 "already_deleted",
                 "task is already deleted",
             ));
         }
         let now = format_utc(ctx.now);
-        task.status = TaskStatus::Deleted;
-        task.end = Some(now.clone());
-        task.modified = now.clone();
-        task.revision += 1;
-        db::update_task(conn, &profile, &task).await?;
-        all[idx] = task.clone();
-        let mut snapshots = vec![snapshot];
-        if let Some((old_parent, _)) =
-            update_parent_mask(conn, &profile, &mut all, &task, &now).await?
-        {
-            push_unique_snapshot(&mut snapshots, old_parent);
-        }
+        let mut snapshots = Vec::new();
+        let mut touched = HashSet::new();
+        let task = delete_task_with_cascade(
+            conn,
+            &profile,
+            &mut all,
+            idx,
+            cascade,
+            &now,
+            &mut snapshots,
+            &mut touched,
+        )
+        .await?;
         record_undo(conn, &profile, "delete", &ctx, &snapshots, &[]).await?;
         Ok(task)
     }
@@ -2208,6 +2583,7 @@ async fn apply_task_action(
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
     let case_sensitive = search_case_sensitive(&snapshot.values);
+    let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
     db::begin(conn).await?;
 
     let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64), ApiError> = async {
@@ -2227,11 +2603,21 @@ async fn apply_task_action(
         let mut created_uuids: Vec<Uuid> = Vec::new();
         let mut updated_uuids: Vec<Uuid> = Vec::new();
         let mut errors: Vec<ActionError> = Vec::new();
+        let mut cascade_touched: HashSet<Uuid> = HashSet::new();
 
         for selected_task in &selected.tasks {
             let uuid = selected_task.uuid;
             let identifier = Some(selected_task.uuid.to_string());
+            let already_cascaded = matches!(action, "delete" | "modify" | "annotate" | "purge")
+                && cascade_touched.contains(&uuid);
             let result: Result<ActionItem, ActionError> = async {
+                if already_cascaded {
+                    return Ok(ActionItem {
+                        updated: None,
+                        created: Vec::new(),
+                        snapshots: Vec::new(),
+                    });
+                }
                 let idx = all.iter().position(|t| t.uuid == uuid).ok_or_else(|| {
                     ActionError::new(identifier.clone(), "not_found", "task no longer exists")
                 })?;
@@ -2280,23 +2666,19 @@ async fn apply_task_action(
                                 "task is already deleted",
                             ));
                         }
-                        let mut task = current.clone();
-                        task.status = TaskStatus::Deleted;
-                        task.end = Some(now_string.clone());
-                        task.modified = now_string.clone();
-                        task.revision += 1;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) =
-                            update_parent_mask(conn, &profile, &mut all, &task, &now_string)
-                                .await
-                                .map_err(|e| action_error(identifier.clone(), e))?
-                        {
-                            push_unique_snapshot(&mut snapshots, old_parent);
-                        }
+                        let mut snapshots = Vec::new();
+                        let task = delete_task_with_cascade(
+                            conn,
+                            &profile,
+                            &mut all,
+                            idx,
+                            cascade,
+                            &now_string,
+                            &mut snapshots,
+                            &mut cascade_touched,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?;
                         Ok(ActionItem {
                             updated: Some(task),
                             created: Vec::new(),
@@ -2373,14 +2755,22 @@ async fn apply_task_action(
                         })
                     }
                     "purge" => {
-                        db::purge_task(conn, &profile, task_uuid(&current))
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all.remove(idx);
+                        let mut snapshots = Vec::new();
+                        purge_task_with_cascade(
+                            conn,
+                            &profile,
+                            &mut all,
+                            idx,
+                            cascade,
+                            &mut snapshots,
+                            &mut cascade_touched,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?;
                         Ok(ActionItem {
                             updated: None,
                             created: Vec::new(),
-                            snapshots: vec![current],
+                            snapshots,
                         })
                     }
                     "modify" => {
@@ -2388,23 +2778,21 @@ async fn apply_task_action(
                             .modification
                             .as_ref()
                             .expect("validated modification");
-                        let mut task = current.clone();
-                        apply_modification(&mut task, modification, &all, &ctx)
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        task.modified = now_string.clone();
-                        task.revision += 1;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
-                        let mut snapshots = vec![current];
-                        if let Some((old_parent, _)) =
-                            update_parent_mask(conn, &profile, &mut all, &task, &now_string)
-                                .await
-                                .map_err(|e| action_error(identifier.clone(), e))?
-                        {
-                            push_unique_snapshot(&mut snapshots, old_parent);
-                        }
+                        let mut snapshots = Vec::new();
+                        let task = modify_task_with_cascade(
+                            conn,
+                            &profile,
+                            &mut all,
+                            idx,
+                            modification,
+                            cascade,
+                            &ctx,
+                            &now_string,
+                            &mut snapshots,
+                            &mut cascade_touched,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?;
                         Ok(ActionItem {
                             updated: Some(task),
                             created: Vec::new(),
@@ -2413,27 +2801,32 @@ async fn apply_task_action(
                     }
                     "annotate" => {
                         let annotation = request.annotation.as_ref().expect("validated annotation");
-                        let entry = match annotation.entry.as_deref() {
-                            Some(raw) => format_utc(parse_datetime(raw, &ctx).map_err(|e| {
-                                ActionError::new(identifier.clone(), "invalid_date", e)
-                            })?),
-                            None => now_string.clone(),
+                        let modification = TaskModification {
+                            add_annotations: Some(vec![taskpacifist_api::AnnotationInput {
+                                description: annotation.description.trim().to_string(),
+                                entry: annotation.entry.clone(),
+                            }]),
+                            ..Default::default()
                         };
-                        let mut task = current.clone();
-                        task.annotations.push(DomainAnnotation {
-                            entry,
-                            description: annotation.description.trim().to_string(),
-                        });
-                        task.modified = now_string;
-                        task.revision += 1;
-                        db::update_task(conn, &profile, &task)
-                            .await
-                            .map_err(|e| action_error(identifier.clone(), e))?;
-                        all[idx] = task.clone();
+                        let mut snapshots = Vec::new();
+                        let task = modify_task_with_cascade(
+                            conn,
+                            &profile,
+                            &mut all,
+                            idx,
+                            &modification,
+                            cascade,
+                            &ctx,
+                            &now_string,
+                            &mut snapshots,
+                            &mut cascade_touched,
+                        )
+                        .await
+                        .map_err(|e| action_error(identifier.clone(), e))?;
                         Ok(ActionItem {
                             updated: Some(task),
                             created: Vec::new(),
-                            snapshots: vec![current],
+                            snapshots,
                         })
                     }
                     "denotate" => {
@@ -2597,10 +2990,6 @@ async fn apply_task_action(
     ))
 }
 
-fn task_uuid(task: &DomainTask) -> Uuid {
-    task.uuid
-}
-
 async fn duplicate_task(
     State(state): State<crate::state::AppState>,
     Path(identifier): Path<String>,
@@ -2665,17 +3054,29 @@ async fn purge_task(
     let rc_pairs = parse_rc_overrides(&pairs);
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
-    let (_snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
 
     db::begin(conn).await?;
     let result: Result<(), ApiError> = async {
-        let all = db::load_tasks(conn, &profile).await?;
+        let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let task = all[idx].clone();
         let etag = task_etag(&task);
         check_if_match(&headers, &etag, true)?;
-        db::purge_task(conn, &profile, task.uuid).await?;
-        record_undo(conn, &profile, "purge", &ctx, &[task], &[]).await?;
+        let mut snapshots = Vec::new();
+        let mut touched = HashSet::new();
+        purge_task_with_cascade(
+            conn,
+            &profile,
+            &mut all,
+            idx,
+            cascade,
+            &mut snapshots,
+            &mut touched,
+        )
+        .await?;
+        record_undo(conn, &profile, "purge", &ctx, &snapshots, &[]).await?;
         Ok(())
     }
     .await;
@@ -2712,30 +3113,39 @@ async fn add_annotation(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
-    let entry = match input.entry.as_deref() {
-        Some(raw) => format_utc(
-            parse_datetime(raw, &ctx)
-                .map_err(|e| ApiError::validation_field("entry", "invalid_date", e))?,
-        ),
-        None => format_utc(ctx.now),
+    let cascade = recurrence_cascade_enabled(&headers, &snapshot.values);
+    let modification = TaskModification {
+        add_annotations: Some(vec![taskpacifist_api::AnnotationInput {
+            description: input.description.trim().to_string(),
+            entry: input.entry.clone(),
+        }]),
+        ..Default::default()
     };
 
     db::begin(conn).await?;
     let result: Result<DomainTask, ApiError> = async {
-        let all = db::load_tasks(conn, &profile).await?;
+        let mut all = db::load_tasks(conn, &profile).await?;
         let idx = db::resolve_identifier(&all, &identifier)?;
         let snapshot = all[idx].clone();
-        let mut task = snapshot.clone();
-        let etag = task_etag(&task);
+        let etag = task_etag(&snapshot);
         check_if_match(&headers, &etag, false)?;
-        task.annotations.push(DomainAnnotation {
-            entry,
-            description: input.description.trim().to_string(),
-        });
-        task.modified = format_utc(ctx.now);
-        task.revision += 1;
-        db::update_task(conn, &profile, &task).await?;
-        record_undo(conn, &profile, "annotate", &ctx, &[snapshot], &[]).await?;
+        let now = format_utc(ctx.now);
+        let mut snapshots = Vec::new();
+        let mut touched = HashSet::new();
+        let task = modify_task_with_cascade(
+            conn,
+            &profile,
+            &mut all,
+            idx,
+            &modification,
+            cascade,
+            &ctx,
+            &now,
+            &mut snapshots,
+            &mut touched,
+        )
+        .await?;
+        record_undo(conn, &profile, "annotate", &ctx, &snapshots, &[]).await?;
         Ok(task)
     }
     .await;

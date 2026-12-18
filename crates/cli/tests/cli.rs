@@ -530,3 +530,52 @@ async fn cli_search_case_sensitivity() {
 
     handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_custom_aliases_and_custom_reports() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(&url, &["add", "High", "task", "project:Work", "priority:H"]);
+    run_ok(&url, &["add", "Low", "task", "project:Home", "priority:L"]);
+
+    // Custom aliases expand in command and filter positions, including chains.
+    run_ok(&url, &["config", "alias.hi", "priority:H"]);
+    run_ok(&url, &["config", "alias.hitop", "hi list"]);
+    let out = run_ok(&url, &["hitop"]);
+    assert!(out.contains("High task"), "{out}");
+    assert!(!out.contains("Low task"), "{out}");
+    run_ok(&url, &["config", "alias.workfilter", "project:Work"]);
+    assert_eq!(run_ok(&url, &["workfilter", "count"]).trim(), "1");
+
+    // Alias overrides from rc work while fetching config.
+    let out = run_ok(&url, &["rc.alias.fast=count", "fast"]);
+    assert_eq!(out.trim(), "2");
+
+    // Custom report invoked by its configured name, through "custom", and via rc.
+    run_ok(
+        &url,
+        &["config", "report.mywork.columns", "description,project"],
+    );
+    run_ok(&url, &["config", "report.mywork.labels", "Task,Project"]);
+    run_ok(&url, &["config", "report.mywork.sort", "description+"]);
+    run_ok(&url, &["config", "report.mywork.filter", "project:Work"]);
+    let out = run_ok(&url, &["mywork"]);
+    assert!(out.contains("High task"), "{out}");
+    assert!(!out.contains("Low task"), "{out}");
+    assert!(out.contains("Task"), "{out}");
+    assert!(out.contains("Project"), "{out}");
+    let out = run_ok(&url, &["custom", "mywork"]);
+    assert!(out.contains("High task"), "{out}");
+    let out = run_ok(
+        &url,
+        &[
+            "rc.report.adhoc.columns=description",
+            "rc.report.adhoc.filter=project:Home",
+            "adhoc",
+        ],
+    );
+    assert!(out.contains("Low task"), "{out}");
+    assert!(!out.contains("High task"), "{out}");
+
+    handle.abort();
+}

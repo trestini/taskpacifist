@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -72,6 +72,8 @@ pub enum Command {
     Version,
     Info,
     Help,
+    Custom,
+    CustomReport,
 }
 
 impl Command {
@@ -142,6 +144,7 @@ impl Command {
             "show" => Some(Command::Show),
             "udas" | "_udas" => Some(Command::Udas),
             "diagnostics" => Some(Command::Diagnostics),
+            "custom" => Some(Command::Custom),
             "version" | "--version" => Some(Command::Version),
             "info" => Some(Command::Info),
             "help" | "--help" | "-h" => Some(Command::Help),
@@ -158,7 +161,7 @@ pub struct ParsedArgs {
     pub rc_overrides: Vec<(String, String)>,
 }
 
-fn extract_rc_overrides(args: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+pub fn extract_rc_overrides(args: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
     let mut rest = Vec::new();
     let mut overrides = Vec::new();
     for arg in args {
@@ -178,8 +181,135 @@ fn extract_rc_overrides(args: Vec<String>) -> (Vec<String>, Vec<(String, String)
     (rest, overrides)
 }
 
+fn lex_alias_value(value: &str) -> Vec<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for &ch in &chars {
+        if escaped {
+            current.push(ch);
+            has_token = true;
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            has_token = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn alias_map(config: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    if let Some(config) = config {
+        for (key, value) in config {
+            if let Some(name) = key.strip_prefix("alias.") {
+                if !name.is_empty() {
+                    aliases.insert(name.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn custom_report_names(config: Option<&BTreeMap<String, String>>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(config) = config {
+        for key in config.keys() {
+            if let Some(rest) = key.strip_prefix("report.") {
+                if let Some(name) = rest.strip_suffix(".columns") {
+                    if !name.is_empty() {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn expand_aliases(args: Vec<String>, aliases: &BTreeMap<String, String>) -> Vec<String> {
+    if aliases.is_empty() {
+        return args;
+    }
+    let mut tokens = args;
+    for _ in 0..100 {
+        let mut changed = false;
+        let mut expanded = Vec::with_capacity(tokens.len());
+        let mut terminated = false;
+        for token in tokens {
+            if terminated {
+                expanded.push(token);
+                continue;
+            }
+            if token == "--" {
+                terminated = true;
+                expanded.push(token);
+                continue;
+            }
+            if token.starts_with("rc.") {
+                expanded.push(token);
+                continue;
+            }
+            if let Some(value) = aliases.get(&token) {
+                expanded.extend(lex_alias_value(value));
+                changed = true;
+            } else {
+                expanded.push(token);
+            }
+        }
+        tokens = expanded;
+        if !changed {
+            break;
+        }
+    }
+    tokens
+}
+
 pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
-    let (tokens, rc_overrides) = extract_rc_overrides(args);
+    parse_args_with_config(args, None)
+}
+
+pub fn parse_args_with_config(
+    args: Vec<String>,
+    config: Option<&BTreeMap<String, String>>,
+) -> Result<ParsedArgs, String> {
+    let aliases = alias_map(config);
+    let expanded = expand_aliases(args, &aliases);
+    let (tokens, rc_overrides) = extract_rc_overrides(expanded);
     if tokens.is_empty() {
         return Ok(ParsedArgs {
             command: Command::Next,
@@ -189,9 +319,15 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
         });
     }
 
+    let custom_reports = custom_report_names(config);
+    let is_custom_report = |token: &String| {
+        Command::from_token(token).is_none()
+            && custom_reports.contains(token)
+            && !token.starts_with('-')
+    };
     let command_pos = tokens
         .iter()
-        .position(|token| Command::from_token(token).is_some());
+        .position(|token| Command::from_token(token).is_some() || is_custom_report(token));
 
     let Some(pos) = command_pos else {
         return Ok(ParsedArgs {
@@ -202,9 +338,19 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
         });
     };
 
-    let command = Command::from_token(&tokens[pos]).expect("command token");
     let before = tokens[..pos].to_vec();
     let after = tokens[pos + 1..].to_vec();
+    if is_custom_report(&tokens[pos]) {
+        let mut filter_tokens = before;
+        filter_tokens.extend(after);
+        return Ok(ParsedArgs {
+            command: Command::CustomReport,
+            filter_tokens,
+            command_args: vec![tokens[pos].clone()],
+            rc_overrides,
+        });
+    }
+    let command = Command::from_token(&tokens[pos]).expect("command token");
 
     match command {
         Command::List
@@ -318,6 +464,29 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 rc_overrides,
             })
         }
+        Command::Custom => {
+            let Some((name, rest)) = after.split_first() else {
+                return Err("report name is required for 'custom'".to_string());
+            };
+            let mut filter_tokens = before;
+            filter_tokens.extend(rest.iter().cloned());
+            Ok(ParsedArgs {
+                command: Command::CustomReport,
+                filter_tokens,
+                command_args: vec![name.clone()],
+                rc_overrides,
+            })
+        }
+        Command::CustomReport => Ok(ParsedArgs {
+            command,
+            filter_tokens: {
+                let mut all = before;
+                all.extend(after);
+                all
+            },
+            command_args: vec![tokens[pos].clone()],
+            rc_overrides,
+        }),
         Command::Undo
         | Command::Stats
         | Command::Summary

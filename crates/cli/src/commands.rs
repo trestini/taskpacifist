@@ -104,6 +104,10 @@ pub async fn run(client: &ApiClient, parsed: ParsedArgs) -> Result<(), CliError>
         Command::Log => log_task(client, &parsed, &rc).await,
         Command::Ids => ids(client, &parsed, &rc).await,
         Command::Uuids => uuids(client, &parsed, &rc).await,
+        Command::Custom | Command::CustomReport => {
+            let name = parsed.command_args.first().cloned().unwrap_or_default();
+            report(client, &name, &parsed, &rc).await
+        }
         Command::Reports => reports(client, &rc).await,
         Command::Columns => columns(&parsed),
         Command::Show => show(client, &parsed, &rc).await,

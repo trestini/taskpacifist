@@ -158,12 +158,17 @@ timestamps are materialized as pending on reads. Mutating requests accept
 `Idempotent-Replayed: true`, and reusing a key with a different request
 returns 422.
 
-Not yet implemented: Taskwarrior hooks, user-defined aliases, offline sync,
-and full interactive TUI behavior.
+Not yet implemented: Taskwarrior hooks, offline sync, and full interactive
+TUI behavior.
 
 Intentional differences from Taskwarrior 3:
 - Numeric task ids are stable and never recycled or renumbered; closed tasks are
   still exported with id 0.
+- `alias.<name>` entries from the effective configuration (including rc
+  overrides) expand recursively in command and filter positions; expansion
+  stops at `--` and is bounded to prevent alias cycles.
+- Reports defined through `report.<name>.columns` can be invoked directly by
+  report name or through `tp custom <name> [filter]`.
 
 Known compatibility differences from Taskwarrior 3:
 - Filter case sensitivity follows `search.case.sensitive` (default `1`).

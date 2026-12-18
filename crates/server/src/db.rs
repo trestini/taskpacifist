@@ -8,112 +8,165 @@ use crate::error::ApiError;
 
 const TASK_COLUMNS: &str = "uuid, id, description, status, project, priority, due, scheduled, wait, until, entry, modified, start, end, recur, rtype, mask, parent, tags, annotations, depends, udas, revision, imask";
 
+const MIGRATIONS: &[(i64, &str)] = &[(1, "initial_schema"), (2, "audit_log"), (3, "tasks_imask")];
+
 pub async fn init_schema(conn: &Connection) -> Result<(), ApiError> {
     conn.execute_batch(
         r#"
-        CREATE TABLE IF NOT EXISTS profiles (
-            profile TEXT PRIMARY KEY,
-            next_task_id INTEGER NOT NULL DEFAULT 1,
-            config_revision INTEGER NOT NULL DEFAULT 0,
-            config_updated_at TEXT
-        );
-        CREATE TABLE IF NOT EXISTS tasks (
-            profile TEXT NOT NULL,
-            uuid TEXT NOT NULL,
-            id INTEGER NOT NULL,
-            description TEXT NOT NULL,
-            status TEXT NOT NULL,
-            project TEXT,
-            priority TEXT,
-            due TEXT,
-            scheduled TEXT,
-            wait TEXT,
-            until TEXT,
-            entry TEXT NOT NULL,
-            modified TEXT NOT NULL,
-            start TEXT,
-            end TEXT,
-            recur TEXT,
-            rtype TEXT,
-            mask TEXT,
-            imask INTEGER,
-            parent TEXT,
-            tags TEXT NOT NULL,
-            annotations TEXT NOT NULL,
-            depends TEXT NOT NULL,
-            udas TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            PRIMARY KEY (profile, uuid)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_profile_id ON tasks(profile, id);
-        CREATE TABLE IF NOT EXISTS config (
-            profile TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            PRIMARY KEY (profile, key)
-        );
-        CREATE TABLE IF NOT EXISTS contexts (
-            profile TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
-            description TEXT,
-            filter TEXT NOT NULL,
-            PRIMARY KEY (profile, name)
+            applied_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS active_contexts (
-            profile TEXT PRIMARY KEY,
-            name TEXT
-        );
-        CREATE TABLE IF NOT EXISTS operations (
-            id TEXT PRIMARY KEY,
-            profile TEXT NOT NULL,
-            command TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            payload TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_operations_profile ON operations(profile);
-        CREATE TABLE IF NOT EXISTS idempotency (
-            profile TEXT NOT NULL,
-            key TEXT NOT NULL,
-            request_hash TEXT NOT NULL,
-            status INTEGER NOT NULL,
-            content_type TEXT,
-            response_body TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (profile, key)
-        );
-        CREATE TABLE IF NOT EXISTS audit_log (
-            id TEXT PRIMARY KEY,
-            profile TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            request_id TEXT NOT NULL,
-            method TEXT NOT NULL,
-            path TEXT NOT NULL,
-            status INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_audit_log_profile ON audit_log(profile);
         "#,
     )
     .await?;
+    let mut applied = HashSet::new();
     let mut rows = conn
         .query(
-            "PRAGMA table_info(tasks)",
+            "SELECT version FROM schema_migrations",
             params_from_iter(Vec::<Value>::new()),
         )
         .await?;
-    let mut has_imask = false;
     while let Some(row) = rows.next().await? {
-        if let Ok(Value::Text(name)) = row.get_value(1) {
-            if name == "imask" {
-                has_imask = true;
+        applied.insert(row_int(&row, 0)?);
+    }
+    for (version, name) in MIGRATIONS {
+        if applied.contains(version) {
+            continue;
+        }
+        run_migration(conn, *version).await?;
+        let applied_at = taskpacifist_core::format_utc(chrono::Utc::now());
+        let version_text = version.to_string();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            [version_text.as_str(), *name, applied_at.as_str()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn run_migration(conn: &Connection, version: i64) -> Result<(), ApiError> {
+    match version {
+        1 => {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS profiles (
+                    profile TEXT PRIMARY KEY,
+                    next_task_id INTEGER NOT NULL DEFAULT 1,
+                    config_revision INTEGER NOT NULL DEFAULT 0,
+                    config_updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS tasks (
+                    profile TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    id INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    project TEXT,
+                    priority TEXT,
+                    due TEXT,
+                    scheduled TEXT,
+                    wait TEXT,
+                    until TEXT,
+                    entry TEXT NOT NULL,
+                    modified TEXT NOT NULL,
+                    start TEXT,
+                    end TEXT,
+                    recur TEXT,
+                    rtype TEXT,
+                    mask TEXT,
+                    imask INTEGER,
+                    parent TEXT,
+                    tags TEXT NOT NULL,
+                    annotations TEXT NOT NULL,
+                    depends TEXT NOT NULL,
+                    udas TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    PRIMARY KEY (profile, uuid)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_profile_id ON tasks(profile, id);
+                CREATE TABLE IF NOT EXISTS config (
+                    profile TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (profile, key)
+                );
+                CREATE TABLE IF NOT EXISTS contexts (
+                    profile TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    filter TEXT NOT NULL,
+                    PRIMARY KEY (profile, name)
+                );
+                CREATE TABLE IF NOT EXISTS active_contexts (
+                    profile TEXT PRIMARY KEY,
+                    name TEXT
+                );
+                CREATE TABLE IF NOT EXISTS operations (
+                    id TEXT PRIMARY KEY,
+                    profile TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_operations_profile ON operations(profile);
+                CREATE TABLE IF NOT EXISTS idempotency (
+                    profile TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    content_type TEXT,
+                    response_body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile, key)
+                );
+                "#,
+            )
+            .await?;
+        }
+        2 => {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id TEXT PRIMARY KEY,
+                    profile TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_log_profile ON audit_log(profile);
+                "#,
+            )
+            .await?;
+        }
+        3 => {
+            let mut rows = conn
+                .query(
+                    "PRAGMA table_info(tasks)",
+                    params_from_iter(Vec::<Value>::new()),
+                )
+                .await?;
+            let mut has_imask = false;
+            while let Some(row) = rows.next().await? {
+                if let Ok(Value::Text(name)) = row.get_value(1)
+                    && name == "imask"
+                {
+                    has_imask = true;
+                }
+            }
+            if !has_imask {
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN imask INTEGER",
+                    params_from_iter(Vec::<Value>::new()),
+                )
+                .await?;
             }
         }
-    }
-    if !has_imask {
-        conn.execute(
-            "ALTER TABLE tasks ADD COLUMN imask INTEGER",
-            params_from_iter(Vec::<Value>::new()),
-        )
-        .await?;
+        _ => {}
     }
     Ok(())
 }
@@ -857,4 +910,75 @@ pub async fn save_idempotency(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn schema_migrations_are_versioned_idempotent_and_upgrade_legacy_tables() {
+        let database = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build database");
+        let conn = database.connect().expect("connect");
+        conn.execute(
+            "CREATE TABLE tasks (profile TEXT NOT NULL, uuid TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (profile, uuid))",
+            params_from_iter(Vec::<Value>::new()),
+        )
+        .await
+        .expect("legacy tasks table");
+
+        init_schema(&conn).await.expect("first migration run");
+        init_schema(&conn).await.expect("second migration run");
+
+        let mut rows = conn
+            .query(
+                "SELECT version, name FROM schema_migrations ORDER BY version",
+                params_from_iter(Vec::<Value>::new()),
+            )
+            .await
+            .expect("query migrations");
+        let mut versions = Vec::new();
+        while let Some(row) = rows.next().await.expect("row") {
+            versions.push((
+                row_int(&row, 0).expect("version"),
+                row_required_text(&row, 1).expect("name"),
+            ));
+        }
+        assert_eq!(
+            versions,
+            vec![
+                (1, "initial_schema".to_string()),
+                (2, "audit_log".to_string()),
+                (3, "tasks_imask".to_string()),
+            ]
+        );
+
+        let mut columns = conn
+            .query(
+                "PRAGMA table_info(tasks)",
+                params_from_iter(Vec::<Value>::new()),
+            )
+            .await
+            .expect("pragma");
+        let mut has_imask = false;
+        while let Some(row) = columns.next().await.expect("column row") {
+            if let Ok(Value::Text(name)) = row.get_value(1)
+                && name == "imask"
+            {
+                has_imask = true;
+            }
+        }
+        assert!(has_imask, "legacy tasks table should receive imask column");
+        let mut audit = conn
+            .query(
+                "SELECT COUNT(*) FROM audit_log",
+                params_from_iter(Vec::<Value>::new()),
+            )
+            .await
+            .expect("audit query");
+        assert!(audit.next().await.expect("audit row").is_some());
+    }
 }

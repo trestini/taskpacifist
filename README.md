@@ -58,6 +58,8 @@ Server environment variables:
 | `TASKPACIFIST_HOOK_MAX_SESSIONS` | `1024` | Upper bound of live hook sessions (oldest evicted first) |
 | `TASKPACIFIST_REQUEST_TIMEOUT_MS` | `60000` | Request timeout returning 504 `gateway_timeout` (`0` disables); timed-out handlers finish safely in the background |
 | `TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS` | `10` | Graceful shutdown drain window for in-flight requests after SIGINT/SIGTERM |
+| `TASKPACIFIST_BACKUP_DIR` | unset | Copy the database file into this directory on startup before opening/migrating it |
+| `TASKPACIFIST_BACKUP_KEEP` | `5` | Number of timestamped startup backups to retain (`0` keeps all) |
 
 CLI environment variables:
 
@@ -244,6 +246,10 @@ hook session. Sessions are pruned on launch/exit by age and by the
   `gateway_timeout` without cancelling a running transaction or hook. SIGINT and
   SIGTERM trigger graceful shutdown with a drain window of
   `TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS`.
+- Schema changes are applied through versioned, idempotent migrations recorded
+  in `schema_migrations`. When `TASKPACIFIST_BACKUP_DIR` is set, the server
+  copies the existing database file there before opening/migrating it and
+  rotates timestamped backups according to `TASKPACIFIST_BACKUP_KEEP`.
 
 Out of scope: offline synchronization/replication and a full-screen interactive
 TUI. O Taskwarrior original também não possui TUI embutida; o comando `sync`

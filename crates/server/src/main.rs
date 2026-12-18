@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
-use taskpacifist_server::{build_router, open_state_with_hardening};
+use taskpacifist_server::{backup, build_router, open_state_with_hardening};
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -56,6 +57,26 @@ async fn main() {
         shutdown_timeout_secs = hardening.shutdown_timeout_secs,
         "hardening configuration loaded"
     );
+    if let Ok(backup_dir) = std::env::var("TASKPACIFIST_BACKUP_DIR")
+        && !backup_dir.trim().is_empty()
+    {
+        let keep = std::env::var("TASKPACIFIST_BACKUP_KEEP")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(5);
+        match backup::backup_database(&db_path, Path::new(backup_dir.trim()), keep) {
+            Ok(Some(path)) => {
+                tracing::info!(backup = %path.display(), "database backup created");
+            }
+            Ok(None) => {
+                tracing::info!("database backup skipped (no existing database file)");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to back up database");
+                std::process::exit(1);
+            }
+        }
+    }
     let state = match open_state_with_hardening(&db_path, tokens, timezone, hardening).await {
         Ok(state) => state,
         Err(err) => {

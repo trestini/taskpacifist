@@ -125,8 +125,25 @@ Not yet implemented: Taskwarrior hooks, aliases and configurable urgency
 coefficients, `exec`/`calc`, recurrence template/mask parity (monthly periods
 use 30-day approximations), offline sync, and advanced terminal formatting.
 
+Known compatibility differences from Taskwarrior 3:
+- Numeric task ids are stable per task in the server API instead of
+  Taskwarrior's compact working-set ids (Taskwarrior renumbers active tasks and
+  exports completed/deleted tasks with id 0; Taskpacifist exports closed tasks
+  with id 0 but keeps stored ids stable).
+- Recurring tasks are materialized directly on completion instead of using a
+  separate recurring template plus child instances with `mask`/`imask`.
+- Filter case sensitivity follows Taskwarrior 3's default (case-sensitive text
+  matching, case-insensitive status matching); the `search.caseSensitive`
+  config key is not yet honored.
+
 ## Tests
 
 ```sh
 cargo test --workspace
 ```
+
+`crates/cli/tests/golden.rs` contains golden compatibility tests that run both
+Taskpacifist and the real `task` 3.x binary in isolated environments and compare
+normalized exports, filters, counts, date expressions, modifications,
+annotations, dependencies, start/stop, duplicate, complete, delete and undo.
+If a Taskwarrior 3.x binary is not on `PATH`, those tests are skipped.

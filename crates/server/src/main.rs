@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use taskpacifist_server::{build_router, open_state_with_hardening};
 use tokio::net::TcpListener;
@@ -50,6 +51,9 @@ async fn main() {
         rate_limit_burst = hardening.rate_limit_burst,
         max_body_bytes = hardening.max_body_bytes,
         audit_enabled = hardening.audit_enabled,
+        hook_timeout_ms = hardening.hook_timeout_ms,
+        request_timeout_ms = hardening.request_timeout_ms,
+        shutdown_timeout_secs = hardening.shutdown_timeout_secs,
         "hardening configuration loaded"
     );
     let state = match open_state_with_hardening(&db_path, tokens, timezone, hardening).await {
@@ -59,6 +63,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let metrics = state.metrics.clone();
+    let shutdown_timeout = Duration::from_secs(state.hardening.shutdown_timeout_secs);
     let router = build_router(state);
 
     let listener = match TcpListener::bind(&addr).await {
@@ -69,8 +75,51 @@ async fn main() {
         }
     };
     tracing::info!("taskpacifist server listening on http://{addr} (db: {db_path})");
-    if let Err(err) = axum::serve(listener, router).await {
+    if let Err(err) = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         tracing::error!(error = %err, "server error");
         std::process::exit(1);
     }
+    let deadline = tokio::time::Instant::now() + shutdown_timeout;
+    while metrics.snapshot().in_flight > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let remaining = metrics.snapshot().in_flight;
+    if remaining > 0 {
+        tracing::warn!(
+            in_flight = remaining,
+            "shutdown timeout reached with requests still running"
+        );
+    } else {
+        tracing::info!("server stopped");
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "failed to listen for Ctrl-C");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("shutdown signal received");
 }

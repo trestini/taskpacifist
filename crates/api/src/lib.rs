@@ -670,6 +670,10 @@ pub struct MetricsResponse {
     pub client_errors_total: u64,
     pub server_errors_total: u64,
     pub rate_limited_total: u64,
+    pub mutations_total: u64,
+    pub in_flight: u64,
+    pub latency_ms_avg: f64,
+    pub latency_ms_max: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,10 @@ pub struct Metrics {
     pub client_errors_total: AtomicU64,
     pub server_errors_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
+    pub mutations_total: AtomicU64,
+    pub in_flight: AtomicI64,
+    pub latency_us_total: AtomicU64,
+    pub latency_us_max: AtomicU64,
 }
 
 pub struct MetricsSnapshot {
@@ -142,20 +147,56 @@ pub struct MetricsSnapshot {
     pub client_errors_total: u64,
     pub server_errors_total: u64,
     pub rate_limited_total: u64,
+    pub mutations_total: u64,
+    pub in_flight: u64,
+    pub latency_ms_avg: f64,
+    pub latency_ms_max: f64,
+}
+
+pub struct InFlightGuard {
+    metrics: Arc<Metrics>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Metrics {
     pub fn snapshot(&self) -> MetricsSnapshot {
+        let requests_total = self.requests_total.load(Ordering::Relaxed);
+        let latency_us_total = self.latency_us_total.load(Ordering::Relaxed);
+        let latency_us_max = self.latency_us_max.load(Ordering::Relaxed);
+        let in_flight = self.in_flight.load(Ordering::Relaxed).max(0) as u64;
         MetricsSnapshot {
-            requests_total: self.requests_total.load(Ordering::Relaxed),
+            requests_total,
             client_errors_total: self.client_errors_total.load(Ordering::Relaxed),
             server_errors_total: self.server_errors_total.load(Ordering::Relaxed),
             rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
+            mutations_total: self.mutations_total.load(Ordering::Relaxed),
+            in_flight,
+            latency_ms_avg: if requests_total == 0 {
+                0.0
+            } else {
+                latency_us_total as f64 / requests_total as f64 / 1000.0
+            },
+            latency_ms_max: latency_us_max as f64 / 1000.0,
         }
     }
 
-    pub fn record_response(&self, status: u16) {
+    pub fn track_in_flight(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlightGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    pub fn record_response(&self, status: u16, latency_us: u64) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.latency_us_total
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.latency_us_max.fetch_max(latency_us, Ordering::Relaxed);
         if (400..500).contains(&status) {
             self.client_errors_total.fetch_add(1, Ordering::Relaxed);
         } else if status >= 500 {

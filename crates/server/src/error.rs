@@ -142,6 +142,15 @@ impl ApiError {
         err
     }
 
+    pub fn gateway_timeout(timeout_ms: u64) -> Self {
+        Self::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "gateway_timeout",
+            "Gateway Timeout",
+            format!("request exceeded the timeout of {timeout_ms} ms"),
+        )
+    }
+
     pub fn service_unavailable(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

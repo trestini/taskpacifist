@@ -211,13 +211,48 @@ async fn observability_middleware(
         .map(str::to_string)
         .unwrap_or_else(new_request_id);
     let auth_profile = state.authenticate(request.headers()).ok();
-    let mut response = next.run(request).await;
+    if matches!(method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") {
+        state
+            .metrics
+            .mutations_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let timeout_ms = state.hardening.request_timeout_ms;
+    let mut response = if timeout_ms == 0 {
+        let _in_flight = state.metrics.track_in_flight();
+        next.run(request).await
+    } else {
+        let metrics = state.metrics.clone();
+        let next_future = next.run(request);
+        let mut task = tokio::spawn(async move {
+            let _in_flight = metrics.track_in_flight();
+            next_future.await
+        });
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), &mut task).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => {
+                tracing::error!(error = ?err, request_id = %request_id, "request task failed");
+                ApiError::internal("request task failed").into_response()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    method = %method,
+                    path = %path,
+                    timeout_ms,
+                    "request timed out"
+                );
+                ApiError::gateway_timeout(timeout_ms).into_response()
+            }
+        }
+    };
     let status = response.status().as_u16();
-    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let latency_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let latency_ms = latency_us as f64 / 1000.0;
     if let Ok(value) = header::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
     }
-    state.metrics.record_response(status);
+    state.metrics.record_response(status, latency_us);
     let profile_label = auth_profile.as_deref().unwrap_or("anonymous");
     if status >= 500 {
         tracing::error!(
@@ -263,20 +298,45 @@ async fn observability_middleware(
         && let Some(profile) = auth_profile
     {
         let timestamp = taskpacifist_core::format_utc(chrono::Utc::now());
-        let guard = state.db.lock().await;
-        if let Err(err) = db::record_audit(
-            &guard,
-            &profile,
-            &timestamp,
-            &request_id,
-            &method,
-            &path,
-            status,
-            state.hardening.audit_max_entries,
-        )
-        .await
-        {
-            tracing::error!(error = ?err, "failed to write audit log entry");
+        let max_entries = state.hardening.audit_max_entries;
+        match state.db.try_lock() {
+            Ok(guard) => {
+                if let Err(err) = db::record_audit(
+                    &guard,
+                    &profile,
+                    &timestamp,
+                    &request_id,
+                    &method,
+                    &path,
+                    status,
+                    max_entries,
+                )
+                .await
+                {
+                    tracing::error!(error = ?err, "failed to write audit log entry");
+                }
+            }
+            Err(_) => {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _in_flight = state.metrics.track_in_flight();
+                    let guard = state.db.lock().await;
+                    if let Err(err) = db::record_audit(
+                        &guard,
+                        &profile,
+                        &timestamp,
+                        &request_id,
+                        &method,
+                        &path,
+                        status,
+                        max_entries,
+                    )
+                    .await
+                    {
+                        tracing::error!(error = ?err, "failed to write audit log entry");
+                    }
+                });
+            }
         }
     }
     response
@@ -309,6 +369,10 @@ async fn get_metrics_handler(
         client_errors_total: snapshot.client_errors_total,
         server_errors_total: snapshot.server_errors_total,
         rate_limited_total: snapshot.rate_limited_total,
+        mutations_total: snapshot.mutations_total,
+        in_flight: snapshot.in_flight,
+        latency_ms_avg: snapshot.latency_ms_avg,
+        latency_ms_max: snapshot.latency_ms_max,
     };
     Ok(json_response(StatusCode::OK, &body, None))
 }

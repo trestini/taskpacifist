@@ -1643,6 +1643,10 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
     assert!(metrics["server_errors_total"].is_u64());
     assert!(metrics["rate_limited_total"].is_u64());
     assert!(metrics["uptime_seconds"].is_u64());
+    assert!(metrics["mutations_total"].as_u64().unwrap() >= 2);
+    assert!(metrics["in_flight"].as_u64().unwrap() >= 1);
+    assert!(metrics["latency_ms_avg"].is_f64());
+    assert!(metrics["latency_ms_max"].is_f64());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1857,4 +1861,82 @@ async fn audit_log_retention_filters_and_pagination() {
     assert_eq!(json_body(&body)["code"], "validation_failed");
     let (status, _, _) = send(&app, "GET", "/v1/audit?since=not-a-time", None, &[]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn request_timeout_returns_504_and_lets_transaction_finish() {
+    let dir = std::env::temp_dir().join(format!(
+        "taskpacifist-request-timeout-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("on-add.01.py");
+    std::fs::write(&script, "#!/bin/sh\nsleep 0.3\ncat\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let app = test_app_with_hardening(HardeningConfig {
+        request_timeout_ms: 50,
+        hook_timeout_ms: 5000,
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let (status, headers, _) = send(&app, "GET", "/v1/config", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+    let location = format!("{}", dir.display());
+    let (status, _, body) = send(
+        &app,
+        "PATCH",
+        "/v1/config",
+        Some(json!({"set": {"hooks.location": location}})),
+        &[("if-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let started = std::time::Instant::now();
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/v1/tasks",
+        Some(json!({"description": "Slow hook task"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_millis(250));
+    let problem = json_body(&body);
+    assert_eq!(problem["code"], "gateway_timeout");
+
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let (status, _, body) = send(&app, "GET", "/v1/tasks", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json_body(&body)["total"],
+        1,
+        "timed-out mutation should complete in the background"
+    );
+
+    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = json_body(&body);
+    assert!(metrics["in_flight"].as_u64().unwrap() >= 1);
+    assert!(metrics["mutations_total"].as_u64().unwrap() >= 2);
+    assert!(metrics["latency_ms_max"].as_f64().unwrap() >= 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

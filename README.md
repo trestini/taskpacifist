@@ -56,6 +56,8 @@ Server environment variables:
 | `TASKPACIFIST_HOOK_TIMEOUT_MS` | `30000` | Per-hook execution timeout (`0` disables) |
 | `TASKPACIFIST_HOOK_SESSION_TTL_SECS` | `300` | Idle hook session lifetime before garbage collection |
 | `TASKPACIFIST_HOOK_MAX_SESSIONS` | `1024` | Upper bound of live hook sessions (oldest evicted first) |
+| `TASKPACIFIST_REQUEST_TIMEOUT_MS` | `60000` | Request timeout returning 504 `gateway_timeout` (`0` disables); timed-out handlers finish safely in the background |
+| `TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS` | `10` | Graceful shutdown drain window for in-flight requests after SIGINT/SIGTERM |
 
 CLI environment variables:
 
@@ -230,10 +232,18 @@ hook session. Sessions are pruned on launch/exit by age and by the
 - Mutating requests are recorded in a persistent `audit_log` table with a
   generated or propagated `X-Request-Id` (returned on every response), actor
   profile, timestamp, method, path and status, independent of the undo journal.
-  `GET /v1/audit?limit=N` lists entries for the authenticated profile.
+  `GET /v1/audit?limit=N` lists entries for the authenticated profile; filters
+  (`method`, `path`, `status`, `request_id`, `since`, `until`) and `offset`
+  pagination return a `total` count. Per-profile retention is capped by
+  `TASKPACIFIST_AUDIT_MAX_ENTRIES`.
 - Structured request logs include request id, method, path, status, latency and
-  profile. `GET /v1/metrics` exposes request/error/rate-limit counters and
-  uptime; `GET /health` verifies database connectivity.
+  profile. `GET /v1/metrics` exposes request/error/rate-limit/mutation counters,
+  active requests (`in_flight`), average/max latency and uptime; `GET /health`
+  verifies database connectivity.
+- Requests exceeding `TASKPACIFIST_REQUEST_TIMEOUT_MS` return `504`
+  `gateway_timeout` without cancelling a running transaction or hook. SIGINT and
+  SIGTERM trigger graceful shutdown with a drain window of
+  `TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS`.
 
 Out of scope: offline synchronization/replication and a full-screen interactive
 TUI. O Taskwarrior original também não possui TUI embutida; o comando `sync`

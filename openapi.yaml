@@ -35,9 +35,10 @@ info:
       `hook_error` (HTTP 422, CLI exit code 4).
     - Production hardening: per-endpoint request body limits return 413
       `payload_too_large`, per-principal token-bucket rate limiting returns 429
-      `rate_limited` with `Retry-After` and `X-RateLimit-*` headers, mutating
-      requests are persisted to an audit log, and every response carries
-      `X-Request-Id`.
+      `rate_limited` with `Retry-After` and `X-RateLimit-*` headers,
+      overlong requests return 504 `gateway_timeout` without cancelling the
+      underlying transaction, mutating requests are persisted to an audit log,
+      and every response carries `X-Request-Id`.
   version: 1.0.0
   license:
     name: MIT
@@ -1427,6 +1428,12 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
+    GatewayTimeout:
+      description: Request exceeded the configured server timeout; problem code `gateway_timeout`
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
   schemas:
     Info:
       type: object
@@ -2606,31 +2613,43 @@ components:
 
     HealthResponse:
       type: object
-      required: [status, version, uptimeSeconds]
+      required: [status, version, uptime_seconds]
       properties:
         status:
           type: string
         version:
           type: string
-        uptimeSeconds:
+        uptime_seconds:
           type: integer
     MetricsResponse:
       type: object
-      required: [uptimeSeconds, requestsTotal, clientErrorsTotal, serverErrorsTotal, rateLimitedTotal]
+      required: [uptime_seconds, requests_total, client_errors_total, server_errors_total, rate_limited_total, mutations_total, in_flight, latency_ms_avg, latency_ms_max]
       properties:
-        uptimeSeconds:
+        uptime_seconds:
           type: integer
-        requestsTotal:
+        requests_total:
           type: integer
-        clientErrorsTotal:
+        client_errors_total:
           type: integer
-        serverErrorsTotal:
+        server_errors_total:
           type: integer
-        rateLimitedTotal:
+        rate_limited_total:
           type: integer
+        mutations_total:
+          type: integer
+          description: Requests using POST, PATCH, PUT or DELETE.
+        in_flight:
+          type: integer
+          description: Requests currently being handled (includes the metrics request itself).
+        latency_ms_avg:
+          type: number
+          format: double
+        latency_ms_max:
+          type: number
+          format: double
     AuditEntry:
       type: object
-      required: [id, timestamp, requestId, method, path, status]
+      required: [id, timestamp, request_id, method, path, status]
       properties:
         id:
           type: string
@@ -2638,7 +2657,7 @@ components:
         timestamp:
           type: string
           format: date-time
-        requestId:
+        request_id:
           type: string
         method:
           type: string

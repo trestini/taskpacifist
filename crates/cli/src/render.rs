@@ -10,7 +10,7 @@ fn cfg<'a>(config: &'a ConfigMap, key: &str) -> Option<&'a str> {
     config.get(key).map(String::as_str)
 }
 
-fn cfg_bool(config: &ConfigMap, key: &str, default: bool) -> bool {
+pub fn cfg_bool(config: &ConfigMap, key: &str, default: bool) -> bool {
     cfg(config, key)
         .map(|v| {
             matches!(
@@ -625,6 +625,19 @@ fn ansi_start(spec: &ColorSpec) -> String {
     }
 }
 
+pub fn search_case_sensitive(config: &ConfigMap) -> bool {
+    config
+        .get("search.case.sensitive")
+        .or_else(|| config.get("search.caseSensitive"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "y"
+            )
+        })
+        .unwrap_or(true)
+}
+
 pub fn colors_enabled(config: &ConfigMap) -> bool {
     let tty = std::io::stdout().is_terminal();
     let color = cfg_bool(config, "color", true);
@@ -676,12 +689,28 @@ impl<'a> Colorizer<'a> {
                     (task.start.is_some() && task.end.is_none()).then(|| "color.active".to_string())
                 }
                 "keyword." => {
-                    let lower = task.description.to_ascii_lowercase();
+                    let sensitive = search_case_sensitive(self.config);
                     self.config
                         .iter()
                         .find(|(k, v)| {
                             k.strip_prefix("color.keyword.").is_some_and(|kw| {
-                                !v.is_empty() && lower.contains(&kw.to_ascii_lowercase())
+                                if v.is_empty() || kw.is_empty() {
+                                    return false;
+                                }
+                                let needle = if sensitive {
+                                    kw.to_string()
+                                } else {
+                                    kw.to_lowercase()
+                                };
+                                let matches = |text: &str| {
+                                    if sensitive {
+                                        text.contains(&needle)
+                                    } else {
+                                        text.to_lowercase().contains(&needle)
+                                    }
+                                };
+                                matches(&task.description)
+                                    || task.annotations.iter().any(|a| matches(&a.description))
                             })
                         })
                         .map(|(k, _)| k.clone())
@@ -695,8 +724,29 @@ impl<'a> Colorizer<'a> {
                 }
                 "project." => match task.project.as_deref() {
                     Some(project) => {
-                        let key = format!("color.project.{project}");
-                        self.color_value(&key).is_some().then_some(key)
+                        let sensitive = search_case_sensitive(self.config);
+                        self.config
+                            .iter()
+                            .find(|(k, v)| {
+                                let Some(prefix) = k.strip_prefix("color.project.") else {
+                                    return false;
+                                };
+                                if prefix.is_empty()
+                                    || prefix == "none"
+                                    || v.trim().is_empty()
+                                    || prefix.chars().count() > project.chars().count()
+                                {
+                                    return false;
+                                }
+                                let project_prefix: String =
+                                    project.chars().take(prefix.chars().count()).collect();
+                                if sensitive {
+                                    project_prefix == prefix
+                                } else {
+                                    project_prefix.eq_ignore_ascii_case(prefix)
+                                }
+                            })
+                            .map(|(k, _)| k.clone())
                     }
                     None => self
                         .color_value("color.project.none")

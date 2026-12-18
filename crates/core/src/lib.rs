@@ -6,7 +6,9 @@ pub mod sort;
 pub mod urgency;
 
 pub use date::{TimeContext, format_compact, format_utc, parse_datetime, parse_timezone};
-pub use filter::{AttributeOperator, FilterExpression, LogicOp, eval_filter, parse_filter};
+pub use filter::{
+    AttributeOperator, FilterExpression, LogicOp, eval_filter, eval_filter_with_case, parse_filter,
+};
 pub use model::{
     Annotation, Computed, Task, TaskStatus, compute_all, compute_all_with_config, refresh_waiting,
 };

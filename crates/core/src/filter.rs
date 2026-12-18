@@ -186,7 +186,7 @@ fn modifier_operator(name: &str) -> Option<AttributeOperator> {
         "is" => Some(AttributeOperator::Is),
         "isnt" | "not" => Some(AttributeOperator::IsNot),
         "has" | "contains" => Some(AttributeOperator::Contains),
-        "doesnotcontain" => Some(AttributeOperator::DoesNotContain),
+        "doesnotcontain" | "hasnt" => Some(AttributeOperator::DoesNotContain),
         "startswith" | "left" => Some(AttributeOperator::StartsWith),
         "endswith" | "right" => Some(AttributeOperator::EndsWith),
         "word" => Some(AttributeOperator::Word),
@@ -369,26 +369,76 @@ fn value_as_string(value: &Option<Value>) -> String {
     }
 }
 
-fn compare_string(attr: &str, value: &str, operator: AttributeOperator) -> bool {
-    // Taskwarrior 3 defaults to case-sensitive matching for text attributes.
+fn compare_string(
+    attr: &str,
+    value: &str,
+    operator: AttributeOperator,
+    case_sensitive: bool,
+) -> bool {
+    // Taskwarrior's search.case.sensitive only affects pattern matching
+    // (contains/word/regex/etc.); equality remains exact.
     let a = attr;
     let v = value;
+    let lower_a = || a.to_lowercase();
+    let lower_v = || v.to_lowercase();
     match operator {
         AttributeOperator::Is => a == v,
         AttributeOperator::IsNot => a != v,
-        AttributeOperator::Contains => a.contains(v),
-        AttributeOperator::DoesNotContain => !a.contains(v),
-        AttributeOperator::StartsWith => a.starts_with(v),
-        AttributeOperator::EndsWith => a.ends_with(v),
-        AttributeOperator::Word => a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v),
-        AttributeOperator::NotWord => !a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v),
+        AttributeOperator::Contains => {
+            if case_sensitive {
+                a.contains(v)
+            } else {
+                lower_a().contains(&lower_v())
+            }
+        }
+        AttributeOperator::DoesNotContain => {
+            if case_sensitive {
+                !a.contains(v)
+            } else {
+                !lower_a().contains(&lower_v())
+            }
+        }
+        AttributeOperator::StartsWith => {
+            if case_sensitive {
+                a.starts_with(v)
+            } else {
+                lower_a().starts_with(&lower_v())
+            }
+        }
+        AttributeOperator::EndsWith => {
+            if case_sensitive {
+                a.ends_with(v)
+            } else {
+                lower_a().ends_with(&lower_v())
+            }
+        }
+        AttributeOperator::Word => {
+            if case_sensitive {
+                a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v)
+            } else {
+                let needle = lower_v();
+                lower_a()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == needle)
+            }
+        }
+        AttributeOperator::NotWord => {
+            if case_sensitive {
+                !a.split(|c: char| !c.is_alphanumeric()).any(|w| w == v)
+            } else {
+                let needle = lower_v();
+                !lower_a()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == needle)
+            }
+        }
         AttributeOperator::Regex => RegexBuilder::new(value)
-            .case_insensitive(false)
+            .case_insensitive(!case_sensitive)
             .build()
             .map(|r| r.is_match(attr))
             .unwrap_or(false),
         AttributeOperator::NotRegex => RegexBuilder::new(value)
-            .case_insensitive(false)
+            .case_insensitive(!case_sensitive)
             .build()
             .map(|r| !r.is_match(attr))
             .unwrap_or(false),
@@ -425,6 +475,7 @@ fn eval_attribute(
     task: &Task,
     computed: &Computed,
     ctx: &TimeContext,
+    case_sensitive: bool,
 ) -> bool {
     let lower = name.to_ascii_lowercase();
     let val = value_as_string(value);
@@ -457,7 +508,7 @@ fn eval_attribute(
     if lower == "status" {
         let status = task.status.as_str().to_ascii_lowercase();
         let value = val.to_ascii_lowercase();
-        return compare_string(&status, &value, operator);
+        return compare_string(&status, &value, operator, true);
     }
 
     if lower == "uuid" {
@@ -466,7 +517,7 @@ fn eval_attribute(
         return match operator {
             AttributeOperator::Is => uuid.starts_with(&needle),
             AttributeOperator::IsNot => !uuid.starts_with(&needle),
-            _ => compare_string(&uuid, &val, operator),
+            _ => compare_string(&uuid, &val, operator, case_sensitive),
         };
     }
 
@@ -500,7 +551,37 @@ fn eval_attribute(
     }
 
     let attr = task.get_attribute(&lower).unwrap_or_default();
-    compare_string(&attr, &val, operator)
+    if lower == "description" {
+        let positive = matches!(
+            operator,
+            AttributeOperator::Contains
+                | AttributeOperator::StartsWith
+                | AttributeOperator::EndsWith
+                | AttributeOperator::Word
+                | AttributeOperator::Regex
+        );
+        let negative = matches!(
+            operator,
+            AttributeOperator::DoesNotContain
+                | AttributeOperator::NotWord
+                | AttributeOperator::NotRegex
+        );
+        if positive || negative {
+            let base = match operator {
+                AttributeOperator::DoesNotContain => AttributeOperator::Contains,
+                AttributeOperator::NotWord => AttributeOperator::Word,
+                AttributeOperator::NotRegex => AttributeOperator::Regex,
+                other => other,
+            };
+            let matches_any = compare_string(&attr, &val, base, case_sensitive)
+                || task
+                    .annotations
+                    .iter()
+                    .any(|a| compare_string(&a.description, &val, base, case_sensitive));
+            return if negative { !matches_any } else { matches_any };
+        }
+    }
+    compare_string(&attr, &val, operator, case_sensitive)
 }
 
 pub fn eval_filter(
@@ -509,10 +590,24 @@ pub fn eval_filter(
     computed: &Computed,
     ctx: &TimeContext,
 ) -> bool {
+    eval_filter_with_case(expr, task, computed, ctx, true)
+}
+
+pub fn eval_filter_with_case(
+    expr: &FilterExpression,
+    task: &Task,
+    computed: &Computed,
+    ctx: &TimeContext,
+    case_sensitive: bool,
+) -> bool {
     match expr {
         FilterExpression::Logic { op, terms } => match op {
-            LogicOp::And => terms.iter().all(|t| eval_filter(t, task, computed, ctx)),
-            LogicOp::Or => terms.iter().any(|t| eval_filter(t, task, computed, ctx)),
+            LogicOp::And => terms
+                .iter()
+                .all(|t| eval_filter_with_case(t, task, computed, ctx, case_sensitive)),
+            LogicOp::Or => terms
+                .iter()
+                .any(|t| eval_filter_with_case(t, task, computed, ctx, case_sensitive)),
         },
         FilterExpression::Tag { name, negate } => {
             let matched = task.tags.iter().any(|t| t == name)
@@ -525,7 +620,8 @@ pub fn eval_filter(
             value,
             negate,
         } => {
-            let matched = eval_attribute(name, *operator, value, task, computed, ctx);
+            let matched =
+                eval_attribute(name, *operator, value, task, computed, ctx, case_sensitive);
             matched != *negate
         }
     }

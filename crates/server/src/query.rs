@@ -5,15 +5,15 @@ use taskpacifist_api::{
     CountResult, ExportQuery, Filter, ReportInfo, TaskExport, TaskQuery, TaskQueryResult,
 };
 use taskpacifist_core::{
-    Computed, FilterExpression, LogicOp, Task, TimeContext, compute_all_with_config, eval_filter,
-    format_compact, parse_filter, parse_sort, sort_tasks,
+    Computed, FilterExpression, LogicOp, Task, TimeContext, compute_all_with_config,
+    eval_filter_with_case, format_compact, parse_filter, parse_sort, sort_tasks,
 };
 use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
     ReportDef, apply_overrides, get_report, load_effective_config, recurrence_settings,
-    report_names, report_to_api, urgency_config,
+    report_names, report_to_api, search_case_sensitive, urgency_config,
 };
 use crate::error::ApiError;
 use crate::state::{AppState, config_timezone};
@@ -135,12 +135,13 @@ async fn resolve_tasks(
     taskpacifist_core::refresh_waiting(&mut all_tasks, ctx.now);
     let urgency_config = urgency_config(&snapshot.values);
     let computed = compute_all_with_config(&all_tasks, &ctx, &urgency_config);
+    let case_sensitive = search_case_sensitive(&snapshot.values);
     let mut filtered: Vec<Task> = all_tasks
         .into_iter()
         .filter(|t| {
             computed
                 .get(&t.uuid)
-                .map(|c| eval_filter(&combined, t, c, &ctx))
+                .map(|c| eval_filter_with_case(&combined, t, c, &ctx, case_sensitive))
                 .unwrap_or(false)
         })
         .collect();

@@ -166,9 +166,11 @@ Intentional differences from Taskwarrior 3:
   still exported with id 0.
 
 Known compatibility differences from Taskwarrior 3:
-- Filter case sensitivity follows Taskwarrior 3's default (case-sensitive text
-  matching, case-insensitive status matching); the `search.caseSensitive`
-  config key is not yet honored.
+- Filter case sensitivity follows `search.case.sensitive` (default `1`).
+  Pattern operators (`has`/`contains`, regex, `startswith`/`endswith`, `word`
+  and bare-word description matching) toggle with the setting, while equality
+  checks, tags and status keep Taskwarrior's exact behavior. Color keyword and
+  project rules and `denotate` also follow the setting.
 - Chained recurrence accepts `rtype:chained` and advances from the terminal
   child's end date; Taskwarrior 3.6 rejects `rtype:chained` input.
 

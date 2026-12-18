@@ -588,10 +588,12 @@ async fn denotate(
     rc: &[(&str, String)],
 ) -> Result<(), CliError> {
     let pattern = parsed.command_args.join(" ");
-    let pattern_lower = pattern.to_ascii_lowercase();
+    let (config, _): (Config, _) = client.request_json("GET", "/config", rc, None, &[]).await?;
+    let case_sensitive = render::search_case_sensitive(&config.values);
+    let pattern_lower = pattern.to_lowercase();
     let tasks = resolve_tasks(client, &parsed.filter_tokens, rc).await?;
     for task in &tasks {
-        let matched: Vec<Value> = if pattern_lower.is_empty() {
+        let matched: Vec<Value> = if pattern.is_empty() {
             task.annotations
                 .last()
                 .map(|a| vec![json!({"entry": a.entry, "description": a.description})])
@@ -599,7 +601,13 @@ async fn denotate(
         } else {
             task.annotations
                 .iter()
-                .filter(|a| a.description.to_ascii_lowercase().contains(&pattern_lower))
+                .filter(|a| {
+                    if case_sensitive {
+                        a.description.contains(&pattern)
+                    } else {
+                        a.description.to_lowercase().contains(&pattern_lower)
+                    }
+                })
                 .map(|a| json!({"entry": a.entry, "description": a.description}))
                 .collect()
         };

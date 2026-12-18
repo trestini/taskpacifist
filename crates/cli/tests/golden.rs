@@ -787,3 +787,45 @@ async fn golden_calc_expressions_match_taskwarrior() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_search_case_sensitivity_matches_taskwarrior() {
+    let Some(golden) = Golden::start("golden-case").await else {
+        return;
+    };
+    golden.both_add(&["Buy", "Milk", "project:Work", "+TagOne"]);
+    golden.both_add(&["buy", "bread", "project:work", "+tagone"]);
+    golden.both_ok(&["1", "annotate", "Note", "For", "MILK"]);
+
+    let filters = [
+        "milk",
+        "Milk",
+        "project:WORK",
+        "project:Work",
+        "project.has:WORK",
+        "description.has:MILK",
+        "description.hasnt:MILK",
+        "description.word:milk",
+        "description.word:buy",
+        "description.left:Buy",
+        "description.right:bread",
+        "+TagOne",
+        "+tagone",
+        "/MILK/",
+        "status:PENDING",
+    ];
+    for setting in ["no", "yes"] {
+        let rc = format!("rc.search.case.sensitive={setting}");
+        for filter in filters {
+            let real = golden.real(&[&rc, filter, "count"]);
+            let ours = golden.ours(&[&rc, filter, "count"]);
+            assert!(real.status.success(), "real count {filter}: {:?}", real);
+            assert!(ours.status.success(), "our count {filter}: {:?}", ours);
+            assert_eq!(
+                String::from_utf8_lossy(&ours.stdout).trim(),
+                String::from_utf8_lossy(&real.stdout).trim(),
+                "filter {filter} with {setting}"
+            );
+        }
+    }
+}

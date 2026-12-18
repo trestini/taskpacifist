@@ -12,7 +12,7 @@ pub fn default_config() -> BTreeMap<String, String> {
         ("timezone", ""),
         ("defaultwidth", "80"),
         ("defaultheight", "24"),
-        ("search.caseSensitive", "off"),
+        ("search.case.sensitive", "1"),
         ("recurrence", "1"),
         ("recurrence.limit", "1"),
         ("recurrence.confirmation", "prompt"),
@@ -388,6 +388,14 @@ pub struct RecurrenceSettings {
     pub gc: bool,
     pub limit: i64,
     pub confirmation: bool,
+}
+
+pub fn search_case_sensitive(values: &BTreeMap<String, String>) -> bool {
+    values
+        .get("search.case.sensitive")
+        .or_else(|| values.get("search.caseSensitive"))
+        .map(|v| parse_config_bool(v))
+        .unwrap_or(true)
 }
 
 pub fn parse_config_bool(value: &str) -> bool {

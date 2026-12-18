@@ -23,15 +23,15 @@ use taskpacifist_api::{
 };
 use taskpacifist_core::{
     Annotation as DomainAnnotation, Computed, Task as DomainTask, TaskStatus, TimeContext,
-    UrgencyConfig, compute_all_with_config, eval_filter, format_utc, parse_datetime, parse_filter,
-    update_recurrence_mask,
+    UrgencyConfig, compute_all_with_config, eval_filter_with_case, format_utc, parse_datetime,
+    parse_filter, update_recurrence_mask,
 };
 use turso::Connection;
 use uuid::Uuid;
 
 use crate::config::{
     ConfigSnapshot, apply_overrides, load_effective_config, parse_rc_overrides,
-    patch_config as patch_config_db, urgency_config,
+    patch_config as patch_config_db, search_case_sensitive, urgency_config,
 };
 use crate::db;
 use crate::error::ApiError;
@@ -2207,6 +2207,7 @@ async fn apply_task_action(
     let guard = state.db.lock().await;
     let conn: &Connection = &guard;
     let (snapshot, ctx) = load_config_and_ctx(&state, conn, &headers, &profile, &rc_pairs).await?;
+    let case_sensitive = search_case_sensitive(&snapshot.values);
     db::begin(conn).await?;
 
     let outcome: Result<(Vec<Uuid>, Vec<Uuid>, Vec<ActionError>, i64), ApiError> = async {
@@ -2440,10 +2441,15 @@ async fn apply_task_action(
                         let before = task.annotations.len();
                         match request.annotation_pattern.as_deref() {
                             Some(pattern) if !pattern.trim().is_empty() => {
-                                let needle = pattern.to_ascii_lowercase();
-                                task.annotations.retain(|ann| {
-                                    !ann.description.to_ascii_lowercase().contains(&needle)
-                                });
+                                if case_sensitive {
+                                    task.annotations
+                                        .retain(|ann| !ann.description.contains(pattern));
+                                } else {
+                                    let needle = pattern.to_lowercase();
+                                    task.annotations.retain(|ann| {
+                                        !ann.description.to_lowercase().contains(&needle)
+                                    });
+                                }
                                 if task.annotations.len() == before {
                                     return Err(ActionError::new(
                                         identifier.clone(),
@@ -3069,10 +3075,11 @@ async fn analytics_tasks(
         let expr = parse_filter(raw)
             .map_err(|e| ApiError::validation_field("filter", "invalid_filter", e))?;
         let computed = compute_all_with_config(&tasks, &ctx, &urgency_config(&snapshot.values));
+        let case_sensitive = search_case_sensitive(&snapshot.values);
         tasks.retain(|task| {
             computed
                 .get(&task.uuid)
-                .map(|c| eval_filter(&expr, task, c, &ctx))
+                .map(|c| eval_filter_with_case(&expr, task, c, &ctx, case_sensitive))
                 .unwrap_or(false)
         });
     }

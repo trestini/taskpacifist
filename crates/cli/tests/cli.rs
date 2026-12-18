@@ -440,3 +440,93 @@ async fn cli_report_formatting_and_colors() {
 
     handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_search_case_sensitivity() {
+    let (url, handle) = spawn_server().await;
+
+    run_ok(&url, &["add", "Buy", "Milk", "project:Work"]);
+    run_ok(&url, &["add", "buy", "bread", "project:work"]);
+    run_ok(&url, &["1", "annotate", "Hello", "World"]);
+
+    assert_eq!(run_ok(&url, &["milk", "count"]).trim(), "0");
+    assert_eq!(
+        run_ok(&url, &["rc.search.case.sensitive=off", "milk", "count"]).trim(),
+        "1"
+    );
+    assert_eq!(
+        run_ok(
+            &url,
+            &["rc.search.case.sensitive=off", "project:WORK", "count"]
+        )
+        .trim(),
+        "0"
+    );
+    assert_eq!(
+        run_ok(
+            &url,
+            &["rc.search.case.sensitive=off", "project.has:WORK", "count"]
+        )
+        .trim(),
+        "2"
+    );
+    assert_eq!(run_ok(&url, &["description.has:MILK", "count"]).trim(), "0");
+    assert_eq!(
+        run_ok(
+            &url,
+            &[
+                "rc.search.case.sensitive=off",
+                "description.has:MILK",
+                "count"
+            ]
+        )
+        .trim(),
+        "1"
+    );
+    assert_eq!(
+        run_ok(&url, &["config", "search.case.sensitive"]).trim(),
+        "1"
+    );
+
+    // Denotate follows the same setting.
+    run_ok(&url, &["1", "denotate", "hello"]);
+    let out = run_ok(&url, &["1", "export"]);
+    assert!(out.contains("Hello World"), "{out}");
+    run_ok(
+        &url,
+        &["rc.search.case.sensitive=off", "1", "denotate", "hello"],
+    );
+    let out = run_ok(&url, &["1", "export"]);
+    assert!(!out.contains("Hello World"), "{out}");
+
+    // Color keyword rules follow the same setting.
+    let colored_line = |out: &str| -> bool {
+        out.lines()
+            .find(|line| line.contains("Buy Milk") && !line.contains("2026"))
+            .map(|line| line.contains('\x1b'))
+            .unwrap_or(false)
+    };
+    let out = run_ok(
+        &url,
+        &[
+            "rc._forcecolor=on",
+            "rc.rule.precedence.color=keyword.",
+            "rc.color.keyword.MILK=red",
+            "list",
+        ],
+    );
+    assert!(!colored_line(&out), "{out}");
+    let out = run_ok(
+        &url,
+        &[
+            "rc._forcecolor=on",
+            "rc.search.case.sensitive=off",
+            "rc.rule.precedence.color=keyword.",
+            "rc.color.keyword.MILK=red",
+            "list",
+        ],
+    );
+    assert!(colored_line(&out), "{out}");
+
+    handle.abort();
+}

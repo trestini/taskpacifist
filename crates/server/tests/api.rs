@@ -1344,3 +1344,113 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["period"], "annual");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
+    let app = test_app().await;
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            let body = json!({"description": format!("Concurrent {i}")});
+            let (status, headers, response) =
+                send(&app, "POST", "/v1/tasks", Some(body), &[]).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+            let task = json_body(&response);
+            let id = task["id"].as_i64().expect("id");
+            let etag = headers
+                .get("etag")
+                .expect("etag")
+                .to_str()
+                .unwrap()
+                .to_string();
+            (id, etag)
+        }));
+    }
+    let mut ids = Vec::new();
+    for handle in handles {
+        let (id, _) = handle.await.expect("join create");
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 20, "task ids must be unique under concurrency");
+    assert_eq!(ids.first(), Some(&1));
+    assert_eq!(ids.last(), Some(&20));
+
+    let (_, _, body) = send(
+        &app,
+        "QUERY",
+        "/v1/tasks",
+        Some(json!({"filter": "status:pending", "limit": 100})),
+        &[],
+    )
+    .await;
+    assert_eq!(json_body(&body)["total"], 20);
+
+    let (_, headers, _) = send(&app, "GET", "/v1/tasks/1", None, &[]).await;
+    let etag = headers
+        .get("etag")
+        .expect("etag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut handles = Vec::new();
+    for project in ["Alpha", "Beta"] {
+        let app = app.clone();
+        let etag = etag.clone();
+        handles.push(tokio::spawn(async move {
+            let body = json!({"set": {"project": project}});
+            let (status, _, response) = send(
+                &app,
+                "PATCH",
+                "/v1/tasks/1",
+                Some(body),
+                &[("if-match", &etag)],
+            )
+            .await;
+            let response = if status == StatusCode::OK {
+                Some(
+                    json_body(&response)["project"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                )
+            } else {
+                assert_eq!(status, StatusCode::PRECONDITION_FAILED, "unexpected status");
+                assert_eq!(json_body(&response)["code"], "stale_revision");
+                None
+            };
+            (status, response)
+        }));
+    }
+    let mut statuses = Vec::new();
+    let mut winner_project = None;
+    for handle in handles {
+        let (status, project) = handle.await.expect("join patch");
+        statuses.push(status);
+        if project.is_some() {
+            winner_project = project;
+        }
+    }
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        vec![StatusCode::OK, StatusCode::PRECONDITION_FAILED]
+    );
+    let winner_project = winner_project.expect("one update wins");
+    let (status, headers, body) = send(&app, "GET", "/v1/tasks/1", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let task = json_body(&body);
+    assert_eq!(task["project"], winner_project);
+    assert_eq!(task["revision"], 2);
+    assert_eq!(
+        headers.get("etag").unwrap().to_str().unwrap(),
+        format!("\"{}-2\"", task["uuid"].as_str().unwrap())
+    );
+}

@@ -330,7 +330,10 @@ impl Hooks {
     }
 
     fn script_name(script: &Path) -> String {
-        script.to_string_lossy().to_string()
+        script
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| script.to_string_lossy().to_string())
     }
 
     async fn run_feedback_event(&self, event: &str, stdin_text: &str) -> Result<(), HookFailure> {

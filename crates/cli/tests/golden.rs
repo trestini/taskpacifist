@@ -36,6 +36,7 @@ struct Golden {
     handle: tokio::task::JoinHandle<()>,
     _temp: TempDir,
     taskrc: PathBuf,
+    hooks_dir: PathBuf,
 }
 
 impl Golden {
@@ -60,6 +61,8 @@ impl Golden {
         let temp = TempDir::new(prefix);
         let data_dir = temp.0.join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let hooks_dir = data_dir.join("hooks");
+        std::fs::create_dir_all(&hooks_dir).expect("create hooks dir");
         let taskrc = temp.0.join("taskrc");
         std::fs::write(&taskrc, format!("data.location={}\n", data_dir.display()))
             .expect("write taskrc");
@@ -81,6 +84,7 @@ impl Golden {
             handle,
             _temp: temp,
             taskrc,
+            hooks_dir,
         })
     }
 
@@ -99,10 +103,12 @@ impl Golden {
     fn ours(&self, args: &[&str]) -> Output {
         Command::new(OUR_BIN)
             .env("TASKPACIFIST_URL", &self.url)
+            .env("TASKRC", &self.taskrc)
             .env("TZ", "UTC")
             .env_remove("TASKPACIFIST_TOKEN")
             .stdin(Stdio::null())
             .arg("rc.confirmation=off")
+            .arg(format!("rc.hooks.location={}", self.hooks_dir.display()))
             .args(args)
             .output()
             .expect("run our task")
@@ -134,12 +140,14 @@ impl Golden {
         use std::io::Write as _;
         let mut child = Command::new(OUR_BIN)
             .env("TASKPACIFIST_URL", &self.url)
+            .env("TASKRC", &self.taskrc)
             .env("TZ", "UTC")
             .env_remove("TASKPACIFIST_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .arg("rc.confirmation=off")
+            .arg(format!("rc.hooks.location={}", self.hooks_dir.display()))
             .args(args)
             .spawn()
             .expect("spawn our task");
@@ -150,6 +158,18 @@ impl Golden {
             .write_all(input.as_bytes())
             .expect("write our stdin");
         child.wait_with_output().expect("wait for our task")
+    }
+
+    fn real_verbose(&self, args: &[&str]) -> Output {
+        Command::new("task")
+            .env("TASKRC", &self.taskrc)
+            .env("TZ", "UTC")
+            .env_remove("TASKDATA")
+            .stdin(Stdio::null())
+            .arg("rc.confirmation=off")
+            .args(args)
+            .output()
+            .expect("run real task")
     }
 
     fn both_ok(&self, args: &[&str]) {
@@ -170,6 +190,17 @@ impl Golden {
         let mut full = vec!["add"];
         full.extend_from_slice(args);
         self.both_ok(&full);
+    }
+
+    fn add_hook(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.hooks_dir.join(name);
+        std::fs::write(&path, body).expect("write golden hook");
+        let mut permissions = std::fs::metadata(&path)
+            .expect("hook metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).expect("chmod golden hook");
     }
 
     fn real_export(&self, filter: &[&str]) -> Vec<Value> {
@@ -1270,4 +1301,228 @@ async fn golden_recurrence_confirmation_cascades_match_taskwarrior() {
         String::from_utf8_lossy(&our_purge.stderr)
     );
     check("after confirmed template purge");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_hooks_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-hooks").await else {
+        return;
+    };
+    golden.add_hook(
+        "on-launch.01.py",
+        r#"#!/usr/bin/env python3
+print("launch feedback")
+"#,
+    );
+    golden.add_hook(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+task = json.load(sys.stdin)
+task["description"] = task["description"] + " (hooked)"
+task["project"] = "hookproj"
+task.setdefault("tags", []).append("hooked")
+print("add feedback")
+print(json.dumps(task))
+"#,
+    );
+    golden.add_hook(
+        "on-modify.01.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+modified = json.loads(lines[1])
+modified["project"] = "modified-by-hook"
+modified.setdefault("tags", []).append("modtag")
+print("modify feedback")
+print(json.dumps(modified))
+"#,
+    );
+    golden.add_hook(
+        "on-exit.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+sys.stdin.read()
+print("exit feedback")
+"#,
+    );
+
+    let check = |label: &str| {
+        assert_exports_match(&golden.real_export(&[]), &golden.our_export(&[]), label);
+    };
+
+    let real_add = golden.real_verbose(&["add", "Golden", "task", "due:2027-01-01"]);
+    let ours_add = golden.ours(&["add", "Golden", "task", "due:2027-01-01"]);
+    assert!(
+        real_add.status.success(),
+        "real add failed: {}",
+        String::from_utf8_lossy(&real_add.stderr)
+    );
+    assert!(
+        ours_add.status.success(),
+        "ours add failed: {}",
+        String::from_utf8_lossy(&ours_add.stderr)
+    );
+    for output in [&real_add, &ours_add] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in ["launch feedback", "add feedback", "exit feedback"] {
+            assert!(stderr.contains(expected), "missing {expected}: {stderr}");
+        }
+    }
+    check("hooks after add");
+    for (label, output) in [
+        ("real", golden.real_verbose(&["list"])),
+        ("ours", golden.ours(&["list"])),
+    ] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{label} list failed: {stderr}");
+        assert!(stderr.contains("launch feedback"), "{label}: {stderr}");
+        assert!(stderr.contains("exit feedback"), "{label}: {stderr}");
+    }
+
+    golden.both_ok(&["1", "modify", "priority:H"]);
+    check("hooks after modify");
+    golden.both_ok(&["1", "annotate", "hook note"]);
+    check("hooks after annotate");
+    golden.both_ok(&["1", "start"]);
+    check("hooks after start");
+    golden.both_ok(&["1", "stop"]);
+    check("hooks after stop");
+    golden.both_ok(&["1", "duplicate"]);
+    check("hooks after duplicate");
+    golden.both_ok(&["2", "delete"]);
+    check("hooks after delete");
+    golden.both_ok(&["1", "done"]);
+    check("hooks after done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_hooks_failures_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-hooks-failure").await else {
+        return;
+    };
+    golden.add_hook(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+print("golden hook rejection")
+sys.exit(1)
+"#,
+    );
+    let real = golden.real(&["add", "Rejected", "task"]);
+    let ours = golden.ours(&["add", "Rejected", "task"]);
+    assert_eq!(
+        real.status.code(),
+        Some(4),
+        "real stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert_eq!(
+        ours.status.code(),
+        Some(4),
+        "ours stderr: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    let real_stderr = String::from_utf8_lossy(&real.stderr);
+    let ours_stderr = String::from_utf8_lossy(&ours.stderr);
+    assert!(
+        real_stderr.contains("golden hook rejection"),
+        "{real_stderr}"
+    );
+    assert!(
+        ours_stderr.contains("golden hook rejection"),
+        "{ours_stderr}"
+    );
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "rejected add",
+    );
+
+    std::fs::remove_file(golden.hooks_dir.join("on-add.01.py")).unwrap();
+    golden.add_hook(
+        "on-add.01.py",
+        r#"#!/usr/bin/env python3
+import sys
+sys.exit(3)
+"#,
+    );
+    let real = golden.real(&["add", "Silent", "rejection"]);
+    let ours = golden.ours(&["add", "Silent", "rejection"]);
+    assert_eq!(real.status.code(), Some(4));
+    assert_eq!(ours.status.code(), Some(4));
+    let real_stderr = String::from_utf8_lossy(&real.stderr);
+    let ours_stderr = String::from_utf8_lossy(&ours.stderr);
+    assert!(
+        real_stderr
+            .contains("Hook Error: Expected feedback from failing hook script: on-add.01.py"),
+        "{real_stderr}"
+    );
+    assert!(
+        ours_stderr
+            .contains("Hook Error: Expected feedback from failing hook script: on-add.01.py"),
+        "{ours_stderr}"
+    );
+    assert_exports_match(
+        &golden.real_export(&[]),
+        &golden.our_export(&[]),
+        "silent rejection",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_log_append_prepend_and_purge_match_taskwarrior() {
+    let Some(golden) = Golden::start("golden-log-append").await else {
+        return;
+    };
+    let check = |label: &str| {
+        assert_exports_match(&golden.real_export(&[]), &golden.our_export(&[]), label);
+    };
+
+    golden.both_add(&["Original", "task", "project:Home"]);
+    golden.both_add(&["Purge", "me", "project:Temp"]);
+    check("after add");
+    golden.both_ok(&["log", "Logged", "task", "project:Log", "priority:L"]);
+    check("after log");
+    golden.both_ok(&["1", "append", "appended"]);
+    check("after append");
+    golden.both_ok(&["1", "prepend", "prepended"]);
+    check("after prepend");
+    golden.both_ok(&["1", "start"]);
+    golden.both_ok(&["1", "stop"]);
+    check("after start stop");
+    golden.both_ok(&["2", "delete"]);
+    let real_deleted = golden
+        .real_export(&[])
+        .into_iter()
+        .find(|t| string_field(t, "status").as_deref() == Some("deleted"))
+        .and_then(|t| string_field(&t, "uuid"))
+        .expect("real deleted task uuid");
+    let ours_deleted = golden
+        .our_export(&[])
+        .into_iter()
+        .find(|t| string_field(t, "status").as_deref() == Some("deleted"))
+        .and_then(|t| string_field(&t, "uuid"))
+        .expect("ours deleted task uuid");
+    let real_purge = golden.real(&[&format!("uuid:{real_deleted}"), "purge"]);
+    assert!(
+        real_purge.status.success(),
+        "real purge failed: {}",
+        String::from_utf8_lossy(&real_purge.stderr)
+    );
+    let ours_purge = golden.ours(&[&format!("uuid:{ours_deleted}"), "purge"]);
+    assert!(
+        ours_purge.status.success(),
+        "ours purge failed: {}",
+        String::from_utf8_lossy(&ours_purge.stderr)
+    );
+    check("after purge");
+    golden.both_ok(&["1", "delete"]);
+    check("after delete");
+
+    let real = golden.real(&["999", "modify", "project:Missing"]);
+    let ours = golden.ours(&["999", "modify", "project:Missing"]);
+    assert!(!real.status.success());
+    assert!(!ours.status.success());
+    check("after invalid task error");
 }

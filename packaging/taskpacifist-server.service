@@ -1,0 +1,20 @@
+[Unit]
+Description=Taskpacifist task server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/taskpacifist-server
+Environment=TASKPACIFIST_ADDR=127.0.0.1:8080
+Environment=TASKPACIFIST_DB=/var/lib/taskpacifist/taskpacifist.db
+Environment=TASKPACIFIST_BACKUP_DIR=/var/lib/taskpacifist/backups
+Environment=TASKPACIFIST_BACKUP_KEEP=10
+StateDirectory=taskpacifist
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -263,6 +263,24 @@ hook session. Sessions are pruned on launch/exit by age and by the
   copies the existing database file there before opening/migrating it and
   rotates timestamped backups according to `TASKPACIFIST_BACKUP_KEEP`.
 
+## CI, packaging and release
+
+- `.github/workflows/ci.yml` runs formatting, clippy and the workspace test
+  suite on Linux and macOS.
+- `.github/workflows/release.yml` builds release binaries (`taskpacifist-server`
+  and `tp`) on `v*` tags and attaches Linux x86_64 and macOS arm64 archives to
+  the GitHub release.
+- `Dockerfile` builds a minimal runtime image exposing port `8080` with the
+  database volume at `/data`:
+
+  ```sh
+  docker build -t taskpacifist .
+  docker run -p 8080:8080 -v taskpacifist-data:/data -e TASKPACIFIST_TOKEN=dev-token taskpacifist
+  ```
+
+- `packaging/taskpacifist-server.service` is a sample systemd unit running the
+  server with startup backups enabled and graceful SIGTERM shutdown.
+
 Out of scope: offline synchronization/replication and a full-screen interactive
 TUI. O Taskwarrior original também não possui TUI embutida; o comando `sync`
 permanece apenas como stub informativo de compatibilidade.

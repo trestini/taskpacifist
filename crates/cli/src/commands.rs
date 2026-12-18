@@ -106,7 +106,7 @@ pub async fn run(client: &ApiClient, parsed: ParsedArgs) -> Result<(), CliError>
 
 fn print_help() {
     println!(
-        "Usage: task [rc.override=value] [filter] <command> [arguments]\n\n\
+        "Usage: tp [rc.override=value] [filter] <command> [arguments]\n\n\
 Commands:\n  \
 add <description> [project:x] [+tag] [due:x]   Add a task\n  \
 list | next | ready | waiting [filter]          Show a report\n  \

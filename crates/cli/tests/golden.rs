@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use taskpacifist_server::{build_router, open_state};
 
-const OUR_BIN: &str = env!("CARGO_BIN_EXE_task");
+const OUR_BIN: &str = env!("CARGO_BIN_EXE_tp");
 
 struct TempDir(PathBuf);
 

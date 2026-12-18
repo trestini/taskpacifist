@@ -19,12 +19,12 @@ async fn spawn_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 fn task(url: &str, args: &[&str]) -> std::process::Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_task"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tp"))
         .env("TASKPACIFIST_URL", url)
         .env_remove("TASKPACIFIST_TOKEN")
         .args(args)
         .output()
-        .expect("run task binary");
+        .expect("run tp binary");
     output
 }
 

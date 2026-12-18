@@ -1,7 +1,7 @@
 # Taskpacifist
 
 Remote, Taskwarrior-compatible task manager. The server is the source of truth;
-the CLI (`task` binary) is a thin HTTP client.
+the CLI (`tp` binary) is a thin HTTP client.
 
 - API contract: [`openapi.yaml`](./openapi.yaml) (OpenAPI 3.2.0)
 - Persistence: embedded [Turso Database](https://github.com/tursodatabase/turso)
@@ -13,7 +13,7 @@ the CLI (`task` binary) is a thin HTTP client.
   urgency, virtual tags, sorting
 - `crates/api` — wire DTOs shared with the OpenAPI contract
 - `crates/server` — Axum HTTP server, Turso storage, handlers
-- `crates/cli` — Taskwarrior-style CLI (`task` binary) using the HTTP API
+- `crates/cli` — Taskwarrior-style CLI (`tp` binary) using the HTTP API
 
 ## Running
 
@@ -32,7 +32,7 @@ CLI:
 ```sh
 TASKPACIFIST_URL=http://127.0.0.1:8080 \
 TASKPACIFIST_TOKEN=dev-token \
-cargo run -p taskpacifist-cli --bin task -- list
+cargo run -p taskpacifist-cli --bin tp -- list
 ```
 
 Server environment variables:
@@ -57,30 +57,30 @@ requests use the `default` profile.
 
 ## CLI commands
 
-The binary is named `task` and accepts Taskwarrior-style arguments:
+The binary is named `tp` and accepts Taskwarrior-style arguments:
 
 ```sh
-task add Buy milk project:Home +errand due:tomorrow
-task list
-task next
-task 1 modify project:Work priority:H +urgent
-task 1 annotate waiting for supplier
-task 1 done
-task rc.confirmation=off 2 delete
-task 2 duplicate
-task 2 annotate waiting for supplier
-task 2 done
-task rc.confirmation=off 3 purge
-task undo
-task stats
-task summary
-task calendar 2026-12
-task timesheet
-task burndown
-task project:Work export
-task context define work project:Work && task context work
-task config report.list.sort due+,priority-
-task import tasks.json
+tp add Buy milk project:Home +errand due:tomorrow
+tp list
+tp next
+tp 1 modify project:Work priority:H +urgent
+tp 1 annotate waiting for supplier
+tp 1 done
+tp rc.confirmation=off 2 delete
+tp 2 duplicate
+tp 2 annotate waiting for supplier
+tp 2 done
+tp rc.confirmation=off 3 purge
+tp undo
+tp stats
+tp summary
+tp calendar 2026-12
+tp timesheet
+tp burndown
+tp project:Work export
+tp context define work project:Work && tp context work
+tp config report.list.sort due+,priority-
+tp import tasks.json
 ```
 
 Supported commands: `add`, `list`/`ls`, `next`, `ready`, `waiting`,

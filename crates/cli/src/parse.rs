@@ -234,6 +234,8 @@ pub struct TaskSpec {
     pub udas: BTreeMap<String, Value>,
     pub add_tags: Vec<String>,
     pub remove_tags: Vec<String>,
+    pub depends_add: Vec<String>,
+    pub depends_remove: Vec<String>,
 }
 
 const KNOWN_ATTRIBUTES: &[&str] = &[
@@ -269,6 +271,18 @@ pub fn parse_task_spec(tokens: &[String]) -> TaskSpec {
                 continue;
             }
             let lower = key.to_ascii_lowercase();
+            if lower == "depends" {
+                for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(rest) = item.strip_prefix('-') {
+                        if !rest.is_empty() {
+                            spec.depends_remove.push(rest.to_string());
+                        }
+                    } else {
+                        spec.depends_add.push(item.to_string());
+                    }
+                }
+                continue;
+            }
             if KNOWN_ATTRIBUTES.contains(&lower.as_str()) {
                 spec.attributes.insert(lower, value.to_string());
             } else {

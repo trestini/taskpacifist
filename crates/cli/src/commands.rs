@@ -170,6 +170,9 @@ async fn add(
     if !spec.add_tags.is_empty() {
         body.insert("tags".into(), json!(spec.add_tags));
     }
+    if !spec.depends_add.is_empty() {
+        body.insert("depends".into(), json!(spec.depends_add));
+    }
     if !spec.udas.is_empty() {
         let udas: Map<String, Value> = spec
             .udas
@@ -291,6 +294,12 @@ fn modification_value(parsed: &ParsedArgs) -> Result<Value, CliError> {
     }
     if !spec.remove_tags.is_empty() {
         modification.insert("removeTags".into(), json!(spec.remove_tags));
+    }
+    if !spec.depends_add.is_empty() {
+        modification.insert("addDepends".into(), json!(spec.depends_add));
+    }
+    if !spec.depends_remove.is_empty() {
+        modification.insert("removeDepends".into(), json!(spec.depends_remove));
     }
     if modification.is_empty() {
         return Err(CliError::new("no modifications specified"));
@@ -499,7 +508,7 @@ async fn export(
             rc,
             Some(&body),
             &[],
-            Some("application/x-ndjson"),
+            Some("application/json"),
         )
         .await?;
     std::io::stdout().write_all(&response.body)?;

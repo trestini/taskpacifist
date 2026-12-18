@@ -97,6 +97,24 @@ fn week_start(date: NaiveDate) -> NaiveDate {
     date - Duration::days(days)
 }
 
+fn parse_weekday(input: &str) -> Option<Weekday> {
+    match input.to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Some(Weekday::Mon),
+        "tue" | "tues" | "tuesday" => Some(Weekday::Tue),
+        "wed" | "wednesday" => Some(Weekday::Wed),
+        "thu" | "thur" | "thurs" | "thursday" => Some(Weekday::Thu),
+        "fri" | "friday" => Some(Weekday::Fri),
+        "sat" | "saturday" => Some(Weekday::Sat),
+        "sun" | "sunday" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn start_of_quarter(date: NaiveDate) -> Option<NaiveDate> {
+    let month = ((date.month() - 1) / 3) * 3 + 1;
+    NaiveDate::from_ymd_opt(date.year(), month, 1)
+}
+
 fn parse_duration(input: &str) -> Option<Duration> {
     let s = input.trim().to_ascii_lowercase();
     let s = s.strip_prefix("in ").map(str::trim).unwrap_or(&s);
@@ -195,10 +213,18 @@ pub fn parse_datetime(input: &str, ctx: &TimeContext) -> Result<DateTime<Utc>, S
         "tomorrow" => return local_to_utc(base_date + Duration::days(1), midnight, ctx.tz),
         "yesterday" => return local_to_utc(base_date - Duration::days(1), midnight, ctx.tz),
         "eod" | "end-of-day" => return local_to_utc(base_date, end_of_day(base_date), ctx.tz),
+        "sow" | "start-of-week" => {
+            return local_to_utc(week_start(base_date), midnight, ctx.tz);
+        }
         "eow" | "end-of-week" => {
             let start = week_start(base_date);
             let end = start + Duration::days(6);
             return local_to_utc(end, end_of_day(end), ctx.tz);
+        }
+        "som" | "start-of-month" => {
+            let start = NaiveDate::from_ymd_opt(base_date.year(), base_date.month(), 1)
+                .ok_or_else(|| "date out of range".to_string())?;
+            return local_to_utc(start, midnight, ctx.tz);
         }
         "eom" | "end-of-month" => {
             let (y, m) = (base_date.year(), base_date.month());
@@ -211,12 +237,42 @@ pub fn parse_datetime(input: &str, ctx: &TimeContext) -> Result<DateTime<Utc>, S
             let end = first_next - Duration::days(1);
             return local_to_utc(end, end_of_day(end), ctx.tz);
         }
+        "soq" | "start-of-quarter" => {
+            let start =
+                start_of_quarter(base_date).ok_or_else(|| "date out of range".to_string())?;
+            return local_to_utc(start, midnight, ctx.tz);
+        }
+        "eoq" | "end-of-quarter" => {
+            let start =
+                start_of_quarter(base_date).ok_or_else(|| "date out of range".to_string())?;
+            let next = start + Duration::days(92);
+            let next_quarter =
+                start_of_quarter(next).ok_or_else(|| "date out of range".to_string())?;
+            let end = next_quarter - Duration::days(1);
+            return local_to_utc(end, end_of_day(end), ctx.tz);
+        }
+        "soy" | "start-of-year" => {
+            let start = NaiveDate::from_ymd_opt(base_date.year(), 1, 1)
+                .ok_or_else(|| "date out of range".to_string())?;
+            return local_to_utc(start, midnight, ctx.tz);
+        }
         "eoy" | "end-of-year" => {
             let end = NaiveDate::from_ymd_opt(base_date.year(), 12, 31)
                 .ok_or_else(|| "date out of range".to_string())?;
             return local_to_utc(end, end_of_day(end), ctx.tz);
         }
         _ => {}
+    }
+
+    if let Some(weekday) = parse_weekday(&lower) {
+        let today_idx = base_date.weekday().num_days_from_monday() as i64;
+        let target_idx = weekday.num_days_from_monday() as i64;
+        let mut ahead = (target_idx - today_idx).rem_euclid(7);
+        if ahead == 0 {
+            ahead = 7;
+        }
+        let date = base_date + Duration::days(ahead);
+        return local_to_utc(date, midnight, ctx.tz);
     }
 
     if let Some(time) = parse_time_of_day(&lower) {

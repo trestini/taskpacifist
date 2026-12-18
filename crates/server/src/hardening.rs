@@ -13,6 +13,12 @@ pub struct HardeningConfig {
     pub rate_limit_rps: f64,
     pub rate_limit_burst: f64,
     pub audit_enabled: bool,
+    pub hook_timeout_ms: u64,
+    pub hook_session_ttl_secs: u64,
+    pub hook_max_sessions: usize,
+    pub audit_max_entries: usize,
+    pub request_timeout_ms: u64,
+    pub shutdown_timeout_secs: u64,
 }
 
 impl Default for HardeningConfig {
@@ -26,6 +32,12 @@ impl Default for HardeningConfig {
             rate_limit_rps: 100.0,
             rate_limit_burst: 200.0,
             audit_enabled: true,
+            hook_timeout_ms: 30_000,
+            hook_session_ttl_secs: 300,
+            hook_max_sessions: 1024,
+            audit_max_entries: 10_000,
+            request_timeout_ms: 60_000,
+            shutdown_timeout_secs: 10,
         }
     }
 }
@@ -41,6 +53,13 @@ fn env_f64(name: &str, default: f64) -> f64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(default)
 }
 
@@ -73,6 +92,27 @@ impl HardeningConfig {
             rate_limit_rps: env_f64("TASKPACIFIST_RATE_LIMIT_RPS", defaults.rate_limit_rps),
             rate_limit_burst: env_f64("TASKPACIFIST_RATE_LIMIT_BURST", defaults.rate_limit_burst),
             audit_enabled: env_bool("TASKPACIFIST_AUDIT", defaults.audit_enabled),
+            hook_timeout_ms: env_u64("TASKPACIFIST_HOOK_TIMEOUT_MS", defaults.hook_timeout_ms),
+            hook_session_ttl_secs: env_u64(
+                "TASKPACIFIST_HOOK_SESSION_TTL_SECS",
+                defaults.hook_session_ttl_secs,
+            ),
+            hook_max_sessions: env_usize(
+                "TASKPACIFIST_HOOK_MAX_SESSIONS",
+                defaults.hook_max_sessions,
+            ),
+            audit_max_entries: env_usize(
+                "TASKPACIFIST_AUDIT_MAX_ENTRIES",
+                defaults.audit_max_entries,
+            ),
+            request_timeout_ms: env_u64(
+                "TASKPACIFIST_REQUEST_TIMEOUT_MS",
+                defaults.request_timeout_ms,
+            ),
+            shutdown_timeout_secs: env_u64(
+                "TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS",
+                defaults.shutdown_timeout_secs,
+            ),
         }
     }
 

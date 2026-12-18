@@ -381,11 +381,13 @@ async fn hooks_launch(
         .filter(|v| !v.is_empty())
         .map(hooks::percent_decode);
     if let Some(session_id) = session_id.clone() {
-        state
-            .hook_sessions
-            .lock()
-            .await
-            .insert(session_id, hooks::HookSession::new());
+        let mut sessions = state.hook_sessions.lock().await;
+        hooks::prune_hook_sessions(
+            &mut sessions,
+            state.hardening.hook_session_ttl_secs,
+            state.hardening.hook_max_sessions,
+        );
+        sessions.insert(session_id, hooks::HookSession::new());
     }
     let hook_engine = Hooks::from_request(&state, &headers, &snapshot.values, "launch");
     if let Err(err) = hook_engine.on_launch().await {
@@ -418,7 +420,15 @@ async fn hooks_exit(
     let Some(session_id) = session_id else {
         return Ok(empty_response(StatusCode::NO_CONTENT, &[]));
     };
-    let session = state.hook_sessions.lock().await.remove(&session_id);
+    let session = {
+        let mut sessions = state.hook_sessions.lock().await;
+        hooks::prune_hook_sessions(
+            &mut sessions,
+            state.hardening.hook_session_ttl_secs,
+            state.hardening.hook_max_sessions,
+        );
+        sessions.remove(&session_id)
+    };
     let Some(session) = session else {
         return Ok(empty_response(StatusCode::NO_CONTENT, &[]));
     };

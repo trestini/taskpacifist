@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use taskpacifist_core::{
     Annotation as DomainAnnotation, Task as DomainTask, TaskStatus, format_utc,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -101,6 +101,7 @@ pub struct Hooks {
     session: Option<String>,
     sessions: Arc<Mutex<HashMap<String, HookSession>>>,
     invocation: HookInvocation,
+    timeout_ms: u64,
 }
 
 struct RawHookOutput {
@@ -234,6 +235,7 @@ impl Hooks {
                 data,
                 version: state.server_version.clone(),
             },
+            timeout_ms: state.hardening.hook_timeout_ms,
         }
     }
 
@@ -291,21 +293,62 @@ impl Hooks {
                 });
             }
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_text.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-            drop(stdin);
-        }
-        let output = match child.wait_with_output().await {
-            Ok(output) => output,
-            Err(err) => {
+        let mut stdin = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let input = stdin_text.as_bytes().to_vec();
+        let io_future = async {
+            if let Some(mut stdin) = stdin.take() {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            let read_output = async {
+                let mut buffer = Vec::new();
+                if let Some(mut reader) = stdout_pipe {
+                    let _ = reader.read_to_end(&mut buffer).await;
+                }
+                buffer
+            };
+            let read_error = async {
+                let mut buffer = Vec::new();
+                if let Some(mut reader) = stderr_pipe {
+                    let _ = reader.read_to_end(&mut buffer).await;
+                }
+                buffer
+            };
+            let (out, err) = tokio::join!(read_output, read_error);
+            let status = child.wait().await;
+            (status, out, err)
+        };
+        let joined = if self.timeout_ms == 0 {
+            Ok(io_future.await)
+        } else {
+            tokio::time::timeout(Duration::from_millis(self.timeout_ms), io_future).await
+        };
+        let (status, stdout_bytes, stderr_bytes) = match joined {
+            Ok((status, out, err)) => {
+                let status = match status {
+                    Ok(status) => status,
+                    Err(err) => {
+                        return Err(HookFailure::single(format!(
+                            "Failed to execute '{script_name}' Error: {err}"
+                        )));
+                    }
+                };
+                (status, out, err)
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
                 return Err(HookFailure::single(format!(
-                    "Failed to execute '{script_name}' Error: {err}"
+                    "Hook Error: Hook script timed out after {} ms: {script_name}",
+                    self.timeout_ms
                 )));
             }
         };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let mut json_lines = Vec::new();
         let mut feedback_lines = Vec::new();
         for line in stdout.lines() {
@@ -322,7 +365,7 @@ impl Hooks {
             .filter(|line| !line.trim().is_empty())
             .collect();
         Ok(RawHookOutput {
-            success: output.status.success(),
+            success: status.success(),
             json_lines,
             feedback_lines,
             stderr_lines,
@@ -967,6 +1010,29 @@ pub fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+pub fn prune_hook_sessions(
+    sessions: &mut HashMap<String, HookSession>,
+    ttl_secs: u64,
+    max_sessions: usize,
+) {
+    let now = Instant::now();
+    if ttl_secs > 0 {
+        sessions.retain(|_, session| now.duration_since(session.created).as_secs() < ttl_secs);
+    }
+    if max_sessions > 0 {
+        while sessions.len() >= max_sessions {
+            let Some(oldest_key) = sessions
+                .iter()
+                .min_by_key(|(_, session)| session.created)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest_key);
+        }
+    }
+}
+
 tokio::task_local! {
     static HOOK_FEEDBACK: RefCell<Vec<String>>;
 }
@@ -987,4 +1053,35 @@ pub async fn collect_feedback<F: std::future::Future>(future: F) -> (F::Output, 
             (output, feedback)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_age(age: Duration) -> HookSession {
+        let mut session = HookSession::new();
+        session.created = Instant::now() - age;
+        session
+    }
+
+    #[test]
+    fn prune_hook_sessions_removes_expired_and_oldest_sessions() {
+        let mut sessions = HashMap::new();
+        sessions.insert("fresh".to_string(), HookSession::new());
+        sessions.insert("expired".to_string(), session_age(Duration::from_secs(600)));
+        prune_hook_sessions(&mut sessions, 300, 0);
+        assert!(sessions.contains_key("fresh"));
+        assert!(!sessions.contains_key("expired"));
+
+        let mut sessions = HashMap::new();
+        sessions.insert("oldest".to_string(), session_age(Duration::from_secs(10)));
+        sessions.insert("middle".to_string(), session_age(Duration::from_secs(5)));
+        sessions.insert("newest".to_string(), HookSession::new());
+        prune_hook_sessions(&mut sessions, 300, 3);
+        assert_eq!(sessions.len(), 2);
+        assert!(!sessions.contains_key("oldest"));
+        assert!(sessions.contains_key("middle"));
+        assert!(sessions.contains_key("newest"));
+    }
 }

@@ -52,6 +52,9 @@ Server environment variables:
 | `TASKPACIFIST_RATE_LIMIT_RPS` | `100` | Per-principal token refill rate (`0` disables rate limiting) |
 | `TASKPACIFIST_RATE_LIMIT_BURST` | `200` | Per-principal token bucket size |
 | `TASKPACIFIST_AUDIT` | `on` | Persist mutating requests to the audit log |
+| `TASKPACIFIST_HOOK_TIMEOUT_MS` | `30000` | Per-hook execution timeout (`0` disables) |
+| `TASKPACIFIST_HOOK_SESSION_TTL_SECS` | `300` | Idle hook session lifetime before garbage collection |
+| `TASKPACIFIST_HOOK_MAX_SESSIONS` | `1024` | Upper bound of live hook sessions (oldest evicted first) |
 
 CLI environment variables:
 
@@ -209,8 +212,11 @@ modified; `on-exit`: changed tasks) and must emit task JSON on stdout;
 script sees the previous script's output. Non-JSON stdout and script stderr are
 returned as feedback footnotes on stderr by the CLI. A nonzero exit, missing or
 invalid JSON, wrong task UUID, or wrong task count aborts the command with CLI
-exit code 4 (API problem `hook_error`) and rolls back the mutation. Direct API
-calls run `on-add`/`on-modify`; `on-launch`/`on-exit` require a CLI hook session.
+exit code 4 (API problem `hook_error`) and rolls back the mutation. A hook
+exceeding `TASKPACIFIST_HOOK_TIMEOUT_MS` is killed and reported as `hook_error`.
+Direct API calls run `on-add`/`on-modify`; `on-launch`/`on-exit` require a CLI
+hook session. Sessions are pruned on launch/exit by age and by the
+`TASKPACIFIST_HOOK_MAX_SESSIONS` cap (oldest evicted first).
 
 ## Production hardening
 

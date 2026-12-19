@@ -23,13 +23,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --release -p taskpacifist-server -p taskpacifist-cli
+        run: cargo build --release -p taskpacifist-cli
       - name: Package archive
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/taskpacifist-server target/release/tp dist/
+          cp target/release/tp dist/
           cp README.md openapi.yaml dist/
           archive="taskpacifist-${GITHUB_REF_NAME}-${{ matrix.platform }}.tar.gz"
           tar -czf "$archive" -C dist .

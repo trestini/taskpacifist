@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/taskpacifist-server
+ExecStart=/usr/local/bin/tp server
 Environment=TASKPACIFIST_ADDR=127.0.0.1:8080
 Environment=TASKPACIFIST_DB=/var/lib/taskpacifist/taskpacifist.db
 Environment=TASKPACIFIST_BACKUP_DIR=/var/lib/taskpacifist/backups

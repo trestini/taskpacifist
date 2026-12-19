@@ -1,7 +1,8 @@
 # Taskpacifist
 
 Remote, Taskwarrior-compatible task manager. The server is the source of truth;
-the CLI (`tp` binary) is a thin HTTP client.
+the `tp` binary is an HTTP client that can also start the embedded server via
+`tp server` (enabled by the default `server` Cargo feature).
 
 - API contract: [`openapi.yaml`](./openapi.yaml) (OpenAPI 3.2.0)
 - Persistence: embedded [Turso Database](https://github.com/tursodatabase/turso)
@@ -12,28 +13,40 @@ the CLI (`tp` binary) is a thin HTTP client.
 - `crates/core` — domain model, date expressions, filter parser/evaluator,
   urgency, virtual tags, sorting
 - `crates/api` — wire DTOs shared with the OpenAPI contract
-- `crates/server` — Axum HTTP server, Turso storage, handlers
-- `crates/cli` — Taskwarrior-style CLI (`tp` binary) using the HTTP API
+- `crates/server` — Axum HTTP server library, Turso storage, handlers, embedded
+  server entry point
+- `crates/cli` — Taskwarrior-style CLI (`tp` binary, the single workspace
+  binary) using the HTTP API, with `tp server` behind the `server` feature
 
 ## Running
 
 Server:
 
 ```sh
-TASKPACIFIST_ADDR=127.0.0.1:8080 \
-TASKPACIFIST_DB=./taskpacifist.db \
 TASKPACIFIST_TOKEN=dev-token \
-TASKPACIFIST_TIMEZONE=America/Sao_Paulo \
-cargo run -p taskpacifist-server
+cargo run -- server \
+  --addr 127.0.0.1:8080 \
+  --db ./taskpacifist.db \
+  --timezone America/Sao_Paulo
 ```
+
+`tp server` accepts `--addr`, `--db`, `--timezone`, `--token` (repeatable),
+`--tokens` (comma-separated `token[:profile]`), `--backup-dir` and
+`--backup-keep`. Flags override the corresponding environment variables and
+defaults; `tp server --help` lists every option.
 
 CLI:
 
 ```sh
 TASKPACIFIST_URL=http://127.0.0.1:8080 \
 TASKPACIFIST_TOKEN=dev-token \
-cargo run -p taskpacifist-cli --bin tp -- list
+cargo run -- list
 ```
+
+The `server` feature is enabled by default. Build a thin HTTP-only client with
+`cargo build -p taskpacifist-cli --no-default-features`; in that build
+`tp server` exits with a usage error explaining that server support is not
+compiled in.
 
 Server environment variables:
 
@@ -269,19 +282,19 @@ hook session. Sessions are pruned on launch/exit by age and by the
 
 - `.github/workflows/ci.yml` runs formatting, clippy and the workspace test
   suite on Linux and macOS.
-- `.github/workflows/release.yml` builds release binaries (`taskpacifist-server`
-  and `tp`) on `v*` tags and attaches Linux x86_64 and macOS arm64 archives to
-  the GitHub release.
-- `Dockerfile` builds a minimal runtime image exposing port `8080` with the
-  database volume at `/data`:
+- `.github/workflows/release.yml` builds the single release binary (`tp`) on
+  `v*` tags and attaches Linux x86_64 and macOS arm64 archives to the GitHub
+  release.
+- `Dockerfile` builds a minimal runtime image running `tp server`, exposing
+  port `8080` with the database volume at `/data`:
 
   ```sh
   docker build -t taskpacifist .
   docker run -p 8080:8080 -v taskpacifist-data:/data -e TASKPACIFIST_TOKEN=dev-token taskpacifist
   ```
 
-- `packaging/taskpacifist-server.service` is a sample systemd unit running the
-  server with startup backups enabled and graceful SIGTERM shutdown.
+- `packaging/taskpacifist.service` is a sample systemd unit running
+  `tp server` with startup backups enabled and graceful SIGTERM shutdown.
 
 Out of scope: offline synchronization/replication and a full-screen interactive
 TUI. O Taskwarrior original também não possui TUI embutida; o comando `sync`

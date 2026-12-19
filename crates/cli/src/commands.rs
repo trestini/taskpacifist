@@ -291,7 +291,8 @@ aliases | attributes | commands | reports       Show metadata lists\n  \
 color[s] [legend|<spec>]                       Show colors, legend or a sample\n  \
 get <DOM>... | unique <attr> | urgency         Inspect DOM, unique values or urgency\n  \
 logo | news                                    Show logo or release notes\n  \
-version | info | help                          Show version, server info or help\n\n\
+version | info | help                          Show version, server info or help\n  \
+server [options]                               Start the HTTP server\n\n\
 Environment:\n  \
 TASKPACIFIST_URL    Server URL (default http://127.0.0.1:8080)\n  \
 TASKPACIFIST_TOKEN  Bearer token"

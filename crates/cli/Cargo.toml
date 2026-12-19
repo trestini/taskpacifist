@@ -8,6 +8,10 @@ license.workspace = true
 name = "tp"
 path = "src/main.rs"
 
+[features]
+default = ["server"]
+server = ["dep:taskpacifist-server"]
+
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
@@ -17,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 taskpacifist-api = { path = "../api" }
 taskpacifist-core = { path = "../core" }
+taskpacifist-server = { path = "../server", optional = true }
 tokio.workspace = true
 
 [dev-dependencies]

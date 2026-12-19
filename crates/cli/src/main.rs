@@ -31,6 +31,9 @@ fn new_session_id() -> String {
 }
 
 async fn run(args: Vec<String>) -> Result<(), taskpacifist_cli::CliError> {
+    if taskpacifist_cli::server_cmd::is_server_command(&args) {
+        return taskpacifist_cli::server_cmd::run(&args[1..]).await;
+    }
     let client = ApiClient::from_env()?;
     let raw_args = args.clone();
     let (_, overrides) = extract_rc_overrides(args.clone());

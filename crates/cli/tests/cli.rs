@@ -1491,6 +1491,107 @@ print(json.dumps(modified))
     handle.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp_server_command_starts_embedded_server_and_shuts_down_gracefully() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "taskpacifist-tp-server-{}-{nanos}.db",
+        std::process::id()
+    ));
+    let listen = addr.to_string();
+    let child = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .env_remove("TASKPACIFIST_TOKEN")
+        .env_remove("TASKPACIFIST_TOKENS")
+        .env_remove("TASKPACIFIST_URL")
+        .env_remove("TASKPACIFIST_BACKUP_DIR")
+        .env("TASKPACIFIST_ADDR", "127.0.0.1:1")
+        .args([
+            "server",
+            "--addr",
+            &listen,
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--timezone",
+            "UTC",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn tp server");
+
+    let url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(response) = client.get(format!("{url}/health")).send().await
+            && response.status().is_success()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "embedded server did not become healthy");
+
+    let out = run_ok(&url, &["add", "Served by tp server"]);
+    assert!(out.contains("Created task 1."), "{out}");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+    let output = child.wait_with_output().expect("wait for tp server");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("shutdown signal received"), "{stdout}");
+    assert!(stdout.contains("server stopped"), "{stdout}");
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn tp_server_help_and_invalid_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .args(["server", "--help"])
+        .output()
+        .expect("run tp server --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Usage: tp server [options]"), "{stdout}");
+    assert!(stdout.contains("--addr"), "{stdout}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .args(["server", "--not-a-flag"])
+        .output()
+        .expect("run tp server bad flag");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Unknown server option"), "{stderr}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tp"))
+        .args(["server", "--backup-keep", "abc"])
+        .output()
+        .expect("run tp server bad keep");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Invalid value for --backup-keep"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn cli_reports_friendly_error_when_server_is_unreachable() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temporary listener");

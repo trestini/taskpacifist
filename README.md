@@ -69,7 +69,9 @@ CLI environment variables:
 | `TASKPACIFIST_TOKEN` | unset | Bearer token sent to the server |
 
 If no tokens are configured on the server, authentication is disabled and
-requests use the `default` profile.
+requests use the `default` profile. When the server cannot be reached, `tp`
+prints a friendly error naming the configured URL and reminding you to check
+that the server is running and that `TASKPACIFIST_URL` is correct.
 
 ## CLI commands
 

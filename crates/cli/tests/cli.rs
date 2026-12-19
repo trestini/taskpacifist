@@ -1490,3 +1490,29 @@ print(json.dumps(modified))
 
     handle.abort();
 }
+
+#[test]
+fn cli_reports_friendly_error_when_server_is_unreachable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temporary listener");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+    let url = format!("http://{addr}");
+    let output = task(&url, &["list"]);
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "Unable to connect to the Taskpacifist server at {url}/v1."
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Make sure the server is running and that TASKPACIFIST_URL is set correctly."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error sending request"), "{stderr}");
+}

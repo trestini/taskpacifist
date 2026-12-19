@@ -248,10 +248,28 @@ impl ApiClient {
             let bytes = serde_json::to_vec(body)?;
             request = request.header(CONTENT_TYPE, "application/json").body(bytes);
         }
-        let response = request.send().await?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) if err.is_connect() || err.is_timeout() => {
+                return Err(CliError::new(format!(
+                    "Unable to connect to the Taskpacifist server at {}. Make sure the server is running and that TASKPACIFIST_URL is set correctly.",
+                    self.base
+                )));
+            }
+            Err(err) => return Err(CliError::new(format!("HTTP request failed: {err}"))),
+        };
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response.bytes().await?.to_vec();
+        let body = match response.bytes().await {
+            Ok(bytes) => bytes.to_vec(),
+            Err(err) if err.is_connect() || err.is_timeout() => {
+                return Err(CliError::new(format!(
+                    "Unable to connect to the Taskpacifist server at {}. Make sure the server is running and that TASKPACIFIST_URL is set correctly.",
+                    self.base
+                )));
+            }
+            Err(err) => return Err(CliError::new(format!("HTTP request failed: {err}"))),
+        };
         if let Ok(mut feedback) = self.feedback.lock() {
             for value in headers.get_all(FEEDBACK_HEADER) {
                 if let Ok(raw) = value.to_str() {

@@ -6,6 +6,7 @@ pub mod handlers;
 pub mod hardening;
 pub mod hooks;
 pub mod query;
+pub mod server;
 pub mod state;
 
 pub use state::AppState;

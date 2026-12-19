@@ -8,6 +8,19 @@ the `tp` binary is an HTTP client that can also start the embedded server via
 - Persistence: embedded [Turso Database](https://github.com/tursodatabase/turso)
   via the `turso` crate (no SQLx)
 
+## Acknowledgements
+
+Taskpacifist is an independent project inspired by and built for compatibility
+with [Taskwarrior](https://taskwarrior.org/). Its command-line interface, data
+model, configuration semantics and golden behaviors were modeled after
+Taskwarrior, and this project is very grateful to the Taskwarrior project and
+its contributors for creating and maintaining such a thoughtful, open-source
+tool.
+
+Taskpacifist is not affiliated with, endorsed by, or otherwise connected to the
+Taskwarrior project or its maintainers. References to Taskwarrior are made only
+to describe compatibility goals and behavior parity.
+
 ## Workspace
 
 - `crates/core` — domain model, date expressions, filter parser/evaluator,
@@ -281,10 +294,10 @@ hook session. Sessions are pruned on launch/exit by age and by the
 ## CI, packaging and release
 
 - `.github/workflows/ci.yml` runs formatting, clippy and the workspace test
-  suite on Linux and macOS.
+  suite on Linux x86_64, Linux arm64 and macOS.
 - `.github/workflows/release.yml` builds the single release binary (`tp`) on
-  `v*` tags and attaches Linux x86_64 and macOS arm64 archives to the GitHub
-  release.
+  `v*` tags and attaches Linux x86_64, Linux arm64 and macOS arm64 archives to
+  the GitHub release.
 - `Dockerfile` builds a minimal runtime image running `tp server`, exposing
   port `8080` with the database volume at `/data`:
 

@@ -48,7 +48,7 @@ info:
     identifier: MIT
 jsonSchemaDialect: https://spec.openapis.org/oas/3.2/dialect/base
 servers:
-  - url: /v1
+  - url: /api/v1
     description: Versioned API root on the Taskpacifist server
 security:
   - bearerAuth: []
@@ -81,7 +81,7 @@ paths:
       tags: [Operations]
       operationId: health
       summary: Liveness and database health
-      description: Unauthenticated health check, exempt from rate limiting. This path is served at the server root rather than under `/v1`.
+      description: Unauthenticated health check, exempt from rate limiting. This path is served at the server root rather than under `/api/v1`.
       security: []
       responses:
         '200':

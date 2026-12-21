@@ -86,6 +86,7 @@ Server environment variables:
 | `TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS` | `10` | Graceful shutdown drain window for in-flight requests after SIGINT/SIGTERM |
 | `TASKPACIFIST_BACKUP_DIR` | unset | Copy the database file into this directory on startup before opening/migrating it |
 | `TASKPACIFIST_BACKUP_KEEP` | `5` | Number of timestamped startup backups to retain (`0` keeps all) |
+| `TASKPACIFIST_CORS_ORIGIN` | unset | Allowed browser origin(s) for CORS: `*`, a single origin, or comma-separated origins; unset disables CORS |
 
 CLI environment variables:
 
@@ -271,6 +272,13 @@ hook session. Sessions are pruned on launch/exit by age and by the
   the rate limit headers.
 - Dedicated body size limits are enforced per endpoint, returning `413`
   `payload_too_large` before the handler runs.
+- CORS is disabled by default and enabled by setting `TASKPACIFIST_CORS_ORIGIN`
+  to `*`, one origin (`https://app.example.com`), or a comma-separated list.
+  Preflight requests allow the Taskpacifist methods (including `QUERY`) and
+  request headers (`Authorization`, `Content-Type`, `If-Match`,
+  `Idempotency-Key`, hook and time-zone headers), and responses expose
+  `X-Request-Id`, rate-limit headers, `Retry-After`, `ETag`, `Location` and hook
+  feedback headers.
 - Mutating requests are recorded in a persistent `audit_log` table with a
   generated or propagated `X-Request-Id` (returned on every response), actor
   profile, timestamp, method, path and status, independent of the undo journal.

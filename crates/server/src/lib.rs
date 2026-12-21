@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod config;
+pub mod cors;
 pub mod db;
 pub mod error;
 pub mod handlers;
@@ -18,7 +19,12 @@ use axum::Router;
 use tokio::sync::Mutex;
 
 pub fn build_router(state: AppState) -> Router {
-    handlers::app(state)
+    let cors = cors::cors_layer(state.hardening.cors_origin.as_deref());
+    let router = handlers::app(state);
+    match cors {
+        Some(layer) => router.layer(layer),
+        None => router,
+    }
 }
 
 pub async fn open_state(

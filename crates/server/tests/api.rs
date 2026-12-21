@@ -77,7 +77,7 @@ async fn create_get_modify_lifecycle() {
     let (status, headers, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "description": "Write the API",
             "project": "Work",
@@ -109,7 +109,8 @@ async fn create_get_modify_lifecycle() {
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
     let uuid = task["uuid"].as_str().unwrap().to_string();
 
-    let (status, headers, body) = send(&app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    let (status, headers, body) =
+        send(&app, "GET", &format!("/api/v1/tasks/{uuid}"), None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["description"], "Write the API");
     let etag2 = headers.get("etag").unwrap().to_str().unwrap();
@@ -118,7 +119,7 @@ async fn create_get_modify_lifecycle() {
     let (status, _, _) = send(
         &app,
         "GET",
-        &format!("/v1/tasks/{uuid}"),
+        &format!("/api/v1/tasks/{uuid}"),
         None,
         &[("if-none-match", &etag)],
     )
@@ -129,7 +130,7 @@ async fn create_get_modify_lifecycle() {
     let (status, _, _) = send(
         &app,
         "PATCH",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         Some(json!({"addTags": ["urgent"]})),
         &[],
     )
@@ -139,7 +140,7 @@ async fn create_get_modify_lifecycle() {
     let (status, headers, body) = send(
         &app,
         "PATCH",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         Some(json!({
             "set": {"priority": "H", "due": "2026-12-20"},
             "addTags": ["urgent"],
@@ -160,7 +161,7 @@ async fn create_get_modify_lifecycle() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         Some(json!({"set": {"project": "Home"}})),
         &[("if-match", &etag)],
     )
@@ -168,18 +169,18 @@ async fn create_get_modify_lifecycle() {
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     assert_eq!(json_body(&body)["code"], "stale_revision");
 
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/1/start", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/tasks/1/start", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(json_body(&body)["start"].is_string());
 
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/1/stop", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/tasks/1/stop", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&body).get("start").is_none());
 
     let (status, _, _) = send(
         &app,
         "POST",
-        "/v1/tasks/1/complete",
+        "/api/v1/tasks/1/complete",
         None,
         &[("if-match", &etag_v2)],
     )
@@ -187,14 +188,14 @@ async fn create_get_modify_lifecycle() {
     // etag_v2 is now stale because start and stop incremented the revision.
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
 
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/1/complete", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/tasks/1/complete", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let result = json_body(&body);
     assert_eq!(result["task"]["status"], "completed");
     assert!(result["task"]["end"].is_string());
 
     // Completed task cannot be completed again.
-    let (status, _, _) = send(&app, "POST", "/v1/tasks/1/complete", None, &[]).await;
+    let (status, _, _) = send(&app, "POST", "/api/v1/tasks/1/complete", None, &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
@@ -204,7 +205,7 @@ async fn waiting_and_delete() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Later", "wait": "2030-01-01"})),
         &[("x-time-zone", "UTC")],
     )
@@ -214,7 +215,7 @@ async fn waiting_and_delete() {
     assert_eq!(task["status"], "waiting");
     let etag = format!("\"{}-1\"", task["uuid"].as_str().unwrap());
 
-    let (status, _, body) = send(&app, "GET", "/v1/tasks?report=waiting", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/tasks?report=waiting", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let result = json_body(&body);
     assert_eq!(result["total"], 1);
@@ -223,7 +224,7 @@ async fn waiting_and_delete() {
     let (status, _, _) = send(
         &app,
         "PATCH",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         Some(json!({"set": {"wait": null}})),
         &[("if-match", &etag)],
     )
@@ -233,7 +234,7 @@ async fn waiting_and_delete() {
     let (status, _, body) = send(
         &app,
         "DELETE",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         None,
         &[("if-match", "\"unused-2\"")],
     )
@@ -263,7 +264,7 @@ async fn query_filter_sort_pagination_count_export() {
         let (status, _, body) = send(
             &app,
             "POST",
-            "/v1/tasks",
+            "/api/v1/tasks",
             Some(create(desc, project, tags, priority)),
             &[("x-time-zone", "UTC")],
         )
@@ -279,7 +280,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "filter": "status:pending project:Work +work",
             "sort": "priority-"
@@ -297,7 +298,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "filter": {
                 "type": "logic",
@@ -320,7 +321,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/tasks?filter=status:pending&sort=id%2B&limit=1",
+        "/api/v1/tasks?filter=status:pending&sort=id%2B&limit=1",
         None,
         &[],
     )
@@ -333,7 +334,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "GET",
-        &format!("/v1/tasks?filter=status%3Apending&sort=id%2B&limit=1&cursor={cursor}"),
+        &format!("/api/v1/tasks?filter=status%3Apending&sort=id%2B&limit=1&cursor={cursor}"),
         None,
         &[],
     )
@@ -346,7 +347,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"report": "next"})),
         &[],
     )
@@ -360,7 +361,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/count",
+        "/api/v1/count",
         Some(json!({"filter": "project:Work"})),
         &[],
     )
@@ -372,7 +373,7 @@ async fn query_filter_sort_pagination_count_export() {
     let (status, headers, body) = send(
         &app,
         "QUERY",
-        "/v1/export",
+        "/api/v1/export",
         Some(json!({"filter": "project:Home"})),
         &[("accept", "application/x-ndjson")],
     )
@@ -390,14 +391,14 @@ async fn query_filter_sort_pagination_count_export() {
     assert_eq!(exported["due"].as_str().unwrap().len(), 16);
 
     // Metadata endpoints.
-    let (status, _, body) = send(&app, "GET", "/v1/projects", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/projects", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let projects = json_body(&body);
     assert_eq!(projects["projects"].as_array().unwrap().len(), 2);
-    let (status, _, body) = send(&app, "GET", "/v1/tags", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/tags", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&body)["tags"].as_array().unwrap().len() >= 3);
-    let (status, _, body) = send(&app, "GET", "/v1/reports", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/reports", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&body)["reports"].as_array().unwrap().len() >= 4);
 }
@@ -405,14 +406,14 @@ async fn query_filter_sort_pagination_count_export() {
 #[tokio::test]
 async fn config_patch_and_rc_override() {
     let app = test_app().await;
-    let (status, headers, _) = send(&app, "GET", "/v1/config", None, &[]).await;
+    let (status, headers, _) = send(&app, "GET", "/api/v1/config", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
 
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/config",
+        "/api/v1/config",
         Some(json!({"set": {"timezone": "America/Sao_Paulo", "default.project": "Inbox"}})),
         &[("if-match", &etag)],
     )
@@ -425,7 +426,7 @@ async fn config_patch_and_rc_override() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/config?rc=default.project%3DOverride",
+        "/api/v1/config?rc=default.project%3DOverride",
         None,
         &[],
     )
@@ -434,7 +435,7 @@ async fn config_patch_and_rc_override() {
     assert_eq!(json_body(&body)["values"]["default.project"], "Override");
     assert_eq!(json_body(&body)["values"]["timezone"], "America/Sao_Paulo");
 
-    let (status, _, body) = send(&app, "GET", "/v1/info", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/info", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let info = json_body(&body);
     assert_eq!(info["timeZone"], "America/Sao_Paulo");
@@ -456,7 +457,7 @@ async fn bearer_auth_and_profiles_are_isolated() {
     let (status, _, _) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "secret"})),
         &[],
     )
@@ -466,7 +467,7 @@ async fn bearer_auth_and_profiles_are_isolated() {
     let (status, _, _) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "alice task"})),
         &[("authorization", "Bearer tok-a")],
     )
@@ -476,7 +477,7 @@ async fn bearer_auth_and_profiles_are_isolated() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({})),
         &[("authorization", "Bearer tok-a")],
     )
@@ -491,7 +492,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "description": "Water plants",
             "recur": "daily",
@@ -511,7 +512,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "+CHILD", "sort": "id+"})),
         &[],
     )
@@ -530,7 +531,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, body) = send(
         &app,
         "GET",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         None,
         &[],
     )
@@ -542,7 +543,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, _) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{template_uuid}/complete"),
+        &format!("/api/v1/tasks/{template_uuid}/complete"),
         None,
         &[],
     )
@@ -552,7 +553,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{child_uuid}/complete"),
+        &format!("/api/v1/tasks/{child_uuid}/complete"),
         None,
         &[],
     )
@@ -569,7 +570,7 @@ async fn recurrence_templates_children_masks_and_undo() {
     let (status, _, body) = send(
         &app,
         "GET",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         None,
         &[],
     )
@@ -577,17 +578,24 @@ async fn recurrence_templates_children_masks_and_undo() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["mask"], "+");
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(json_body(&body)["reverted"]["command"], "complete");
 
-    let (status, _, body) = send(&app, "GET", &format!("/v1/tasks/{child_uuid}"), None, &[]).await;
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/tasks/{child_uuid}"),
+        None,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["status"], "pending");
     let (status, _, body) = send(
         &app,
         "GET",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         None,
         &[],
     )
@@ -597,7 +605,8 @@ async fn recurrence_templates_children_masks_and_undo() {
 }
 
 async fn fetch_task_with_etag(app: &Router, uuid: &str) -> (Value, String) {
-    let (status, headers, body) = send(app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    let (status, headers, body) =
+        send(app, "GET", &format!("/api/v1/tasks/{uuid}"), None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let etag = headers
         .get("etag")
@@ -614,7 +623,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "description": "Recurring series",
             "recur": "daily",
@@ -636,7 +645,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "+CHILD", "sort": "id+"})),
         &[],
     )
@@ -662,7 +671,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "DELETE",
-        &format!("/v1/tasks/{child0}"),
+        &format!("/api/v1/tasks/{child0}"),
         None,
         &[("if-match", &etag0)],
     )
@@ -682,7 +691,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     expected_mask.replace_range(0..1, "X");
     assert_eq!(template_now["mask"], expected_mask);
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         fetch_task_with_etag(&app, &child0).await.0["status"],
@@ -698,7 +707,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "DELETE",
-        &format!("/v1/tasks/{child0}"),
+        &format!("/api/v1/tasks/{child0}"),
         None,
         &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
     )
@@ -716,7 +725,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     assert_eq!(template_now["status"], "deleted");
     assert_eq!(template_now["mask"], "X".repeat(mask_len));
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         fetch_task_with_etag(&app, &child0).await.0["status"],
@@ -739,7 +748,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{child0}"),
+        &format!("/api/v1/tasks/{child0}"),
         Some(modification.clone()),
         &[("if-match", &etag0)],
     )
@@ -764,7 +773,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
             .is_none()
     );
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Confirming through rc override cascades to siblings and parent template.
@@ -772,7 +781,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{child0}?rc=recurrence.confirmation=yes"),
+        &format!("/api/v1/tasks/{child0}?rc=recurrence.confirmation=yes"),
         Some(modification),
         &[("if-match", &etag0)],
     )
@@ -784,7 +793,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
         assert!(task["tags"].as_array().unwrap().contains(&json!("cascade")));
     }
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Append and prepend apply independently per task across the series.
@@ -792,7 +801,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{child0}"),
+        &format!("/api/v1/tasks/{child0}"),
         Some(json!({"appendDescription": "tail"})),
         &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
     )
@@ -804,7 +813,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
             "Recurring series tail"
         );
     }
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Appending to a template updates only the template, matching Taskwarrior.
@@ -812,7 +821,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         Some(json!({"appendDescription": "future"})),
         &[
             ("if-match", &etag_template),
@@ -829,7 +838,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
         fetch_task_with_etag(&app, &child0).await.0["description"],
         "Recurring series"
     );
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Modifying the template cascades to active children.
@@ -837,7 +846,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         Some(json!({"addTags": ["propagated"]})),
         &[
             ("if-match", &etag_template),
@@ -855,7 +864,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
             "{uuid}"
         );
     }
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Annotating a child cascades to siblings and template when confirmed.
@@ -863,7 +872,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{child0}/annotations"),
+        &format!("/api/v1/tasks/{child0}/annotations"),
         Some(json!({"description": "series note"})),
         &[("if-match", &etag0), ("x-recurrence-confirmation", "yes")],
     )
@@ -880,7 +889,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
         assert_eq!(annotations.len(), 1, "{uuid}");
         assert_eq!(annotations[0]["description"], "series note");
     }
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Purging a template with any non-deleted child is rejected.
@@ -888,7 +897,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{template_uuid}/purge"),
+        &format!("/api/v1/tasks/{template_uuid}/purge"),
         None,
         &[
             ("if-match", &etag_template),
@@ -917,7 +926,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
         let (status, _, body) = send(
             &app,
             "DELETE",
-            &format!("/v1/tasks/{uuid}"),
+            &format!("/api/v1/tasks/{uuid}"),
             None,
             &[("if-match", &etag), ("x-recurrence-confirmation", "no")],
         )
@@ -928,7 +937,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{template_uuid}/purge"),
+        &format!("/api/v1/tasks/{template_uuid}/purge"),
         None,
         &[
             ("if-match", &etag_template),
@@ -951,7 +960,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/v1/tasks/{template_uuid}/purge"),
+        &format!("/api/v1/tasks/{template_uuid}/purge"),
         None,
         &[
             ("if-match", &etag_template),
@@ -969,7 +978,7 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
         let (status, _, _) = send(
             &app,
             "GET",
-            &format!("/v1/tasks/{}", uuid["uuid"].as_str().unwrap()),
+            &format!("/api/v1/tasks/{}", uuid["uuid"].as_str().unwrap()),
             None,
             &[],
         )
@@ -979,14 +988,14 @@ async fn recurrence_confirmation_cascades_modify_annotate_delete_and_purge() {
     let (status, _, _) = send(
         &app,
         "GET",
-        &format!("/v1/tasks/{template_uuid}"),
+        &format!("/api/v1/tasks/{template_uuid}"),
         None,
         &[],
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let reverted = json_body(&body);
     assert_eq!(reverted["reverted"]["command"], "purge");
@@ -1006,7 +1015,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({
             "description": "Bulk recurring",
             "recur": "daily",
@@ -1025,7 +1034,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "+CHILD", "sort": "id+"})),
         &[],
     )
@@ -1040,7 +1049,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks/actions?rc=recurrence.confirmation%3Dyes",
+        "/api/v1/tasks/actions?rc=recurrence.confirmation%3Dyes",
         Some(json!({
             "filter": "+CHILD",
             "action": "modify",
@@ -1061,7 +1070,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
         );
     }
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     // Deleting all children in one bulk action cascades once and skips tasks
@@ -1069,7 +1078,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks/actions",
+        "/api/v1/tasks/actions",
         Some(json!({"filter": "+CHILD", "action": "delete"})),
         &[("x-recurrence-confirmation", "yes")],
     )
@@ -1091,7 +1100,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
         );
     }
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         fetch_task_with_etag(&app, &child0).await.0["status"],
@@ -1110,7 +1119,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/config",
+        "/api/v1/config",
         Some(json!({"set": {"recurrence.confirmation": "yes"}})),
         &[],
     )
@@ -1119,7 +1128,7 @@ async fn bulk_recurrence_actions_cascade_without_duplicate_effects() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        &format!("/v1/tasks/{child0}"),
+        &format!("/api/v1/tasks/{child0}"),
         Some(json!({"addTags": ["configured"]})),
         &[("if-match", &fetch_task_with_etag(&app, &child0).await.1)],
     )
@@ -1143,7 +1152,7 @@ async fn bulk_actions_are_atomic_by_default_and_report_partial_errors() {
         let (status, _, _) = send(
             &app,
             "POST",
-            "/v1/tasks",
+            "/api/v1/tasks",
             Some(json!({"description": description})),
             &[],
         )
@@ -1154,7 +1163,7 @@ async fn bulk_actions_are_atomic_by_default_and_report_partial_errors() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks/actions",
+        "/api/v1/tasks/actions",
         Some(json!({
             "filter": "status:pending",
             "action": "modify",
@@ -1175,26 +1184,32 @@ async fn bulk_actions_are_atomic_by_default_and_report_partial_errors() {
             .all(|t| t["tags"] == json!(["bulk"]))
     );
 
-    let (status, _, _) = send(&app, "POST", "/v1/tasks/1/start", None, &[]).await;
+    let (status, _, _) = send(&app, "POST", "/api/v1/tasks/1/start", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
 
     let action = json!({"filter": "status:pending", "action": "start"});
-    let (status, _, body) =
-        send(&app, "POST", "/v1/tasks/actions", Some(action.clone()), &[]).await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/api/v1/tasks/actions",
+        Some(action.clone()),
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let problem = json_body(&body);
     assert_eq!(problem["errors"][0]["code"], "already_started");
-    let (_, _, body) = send(&app, "GET", "/v1/tasks/2", None, &[]).await;
+    let (_, _, body) = send(&app, "GET", "/api/v1/tasks/2", None, &[]).await;
     assert!(json_body(&body).get("start").is_none());
 
     let mut soft = action;
     soft["atomic"] = json!(false);
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/actions", Some(soft), &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/tasks/actions", Some(soft), &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let result = json_body(&body);
     assert_eq!(result["applied"], 1);
     assert_eq!(result["errors"].as_array().unwrap().len(), 1);
-    let (_, _, body) = send(&app, "GET", "/v1/tasks/2", None, &[]).await;
+    let (_, _, body) = send(&app, "GET", "/api/v1/tasks/2", None, &[]).await;
     assert!(json_body(&body)["start"].is_string());
 }
 
@@ -1203,12 +1218,19 @@ async fn idempotency_key_replays_identical_mutations() {
     let app = test_app().await;
     let payload = json!({"description": "Only once"});
     let headers = [("idempotency-key", "create-once")];
-    let (status, _, body) = send(&app, "POST", "/v1/tasks", Some(payload.clone()), &headers).await;
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/api/v1/tasks",
+        Some(payload.clone()),
+        &headers,
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     let first_uuid = json_body(&body)["uuid"].as_str().unwrap().to_string();
 
     let (status, response_headers, body) =
-        send(&app, "POST", "/v1/tasks", Some(payload), &headers).await;
+        send(&app, "POST", "/api/v1/tasks", Some(payload), &headers).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(response_headers.get("idempotent-replayed").unwrap(), "true");
     assert_eq!(json_body(&body)["uuid"], first_uuid);
@@ -1216,7 +1238,7 @@ async fn idempotency_key_replays_identical_mutations() {
     let (_, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "status:pending"})),
         &[],
     )
@@ -1226,7 +1248,7 @@ async fn idempotency_key_replays_identical_mutations() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Different"})),
         &headers,
     )
@@ -1241,14 +1263,14 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     let (_, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Original", "project": "Home", "priority": "H"})),
         &[],
     )
     .await;
     let uuid = json_body(&body)["uuid"].as_str().unwrap().to_string();
 
-    let (status, _, body) = send(&app, "POST", "/v1/tasks/1/duplicate", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/tasks/1/duplicate", None, &[]).await;
     assert_eq!(
         status,
         StatusCode::CREATED,
@@ -1262,7 +1284,7 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     let (status, headers, body) = send(
         &app,
         "POST",
-        "/v1/tasks/1/annotations",
+        "/api/v1/tasks/1/annotations",
         Some(json!({"description": "first note"})),
         &[],
     )
@@ -1275,7 +1297,7 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     let (status, headers, body) = send(
         &app,
         "DELETE",
-        "/v1/tasks/1/annotations/0",
+        "/api/v1/tasks/1/annotations/0",
         None,
         &[("if-match", &etag)],
     )
@@ -1292,43 +1314,48 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     let (status, _, _) = send(
         &app,
         "POST",
-        "/v1/tasks/1/purge",
+        "/api/v1/tasks/1/purge",
         None,
         &[("if-match", &etag)],
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _, _) = send(&app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    let (status, _, _) = send(&app, "GET", &format!("/api/v1/tasks/{uuid}"), None, &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _, body) = send(&app, "POST", "/v1/undo", None, &[]).await;
+    let (status, _, body) = send(&app, "POST", "/api/v1/undo", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["reverted"]["command"], "purge");
-    let (status, _, body) = send(&app, "GET", &format!("/v1/tasks/{uuid}"), None, &[]).await;
+    let (status, _, body) = send(&app, "GET", &format!("/api/v1/tasks/{uuid}"), None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["description"], "Original");
 
-    for path in ["/v1/stats", "/v1/summary", "/v1/history", "/v1/undo"] {
+    for path in [
+        "/api/v1/stats",
+        "/api/v1/summary",
+        "/api/v1/history",
+        "/api/v1/undo",
+    ] {
         let (status, _, _) = send(&app, "GET", path, None, &[]).await;
         assert_eq!(status, StatusCode::OK, "GET {path}");
     }
-    let (_, _, body) = send(&app, "GET", "/v1/history", None, &[]).await;
+    let (_, _, body) = send(&app, "GET", "/api/v1/history", None, &[]).await;
     assert!(!json_body(&body)["months"].as_array().unwrap().is_empty());
 
-    let (status, _, body) = send(&app, "GET", "/v1/history?period=daily", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/history?period=daily", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let history = json_body(&body);
     assert_eq!(history["period"], "daily");
     assert!(!history["buckets"].as_array().unwrap().is_empty());
     assert!(history["buckets"][0]["added"].as_i64().unwrap() >= 1);
 
-    let (status, _, _) = send(&app, "GET", "/v1/history?period=hourly", None, &[]).await;
+    let (status, _, _) = send(&app, "GET", "/api/v1/history?period=hourly", None, &[]).await;
     assert!(status.is_client_error());
 
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/burndown?period=weekly&cumulative=off",
+        "/api/v1/burndown?period=weekly&cumulative=off",
         None,
         &[],
     )
@@ -1344,7 +1371,7 @@ async fn duplicate_annotations_purge_undo_and_analytics() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/burndown?period=annual&cumulative=on",
+        "/api/v1/burndown?period=annual&cumulative=on",
         None,
         &[],
     )
@@ -1362,7 +1389,7 @@ async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
         handles.push(tokio::spawn(async move {
             let body = json!({"description": format!("Concurrent {i}")});
             let (status, headers, response) =
-                send(&app, "POST", "/v1/tasks", Some(body), &[]).await;
+                send(&app, "POST", "/api/v1/tasks", Some(body), &[]).await;
             assert_eq!(
                 status,
                 StatusCode::CREATED,
@@ -1394,14 +1421,14 @@ async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
     let (_, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "status:pending", "limit": 100})),
         &[],
     )
     .await;
     assert_eq!(json_body(&body)["total"], 20);
 
-    let (_, headers, _) = send(&app, "GET", "/v1/tasks/1", None, &[]).await;
+    let (_, headers, _) = send(&app, "GET", "/api/v1/tasks/1", None, &[]).await;
     let etag = headers
         .get("etag")
         .expect("etag")
@@ -1417,7 +1444,7 @@ async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
             let (status, _, response) = send(
                 &app,
                 "PATCH",
-                "/v1/tasks/1",
+                "/api/v1/tasks/1",
                 Some(body),
                 &[("if-match", &etag)],
             )
@@ -1452,7 +1479,7 @@ async fn concurrent_writes_are_serialized_and_reject_stale_updates() {
         vec![StatusCode::OK, StatusCode::PRECONDITION_FAILED]
     );
     let winner_project = winner_project.expect("one update wins");
-    let (status, headers, body) = send(&app, "GET", "/v1/tasks/1", None, &[]).await;
+    let (status, headers, body) = send(&app, "GET", "/api/v1/tasks/1", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let task = json_body(&body);
     assert_eq!(task["project"], winner_project);
@@ -1472,12 +1499,12 @@ async fn rate_limiting_returns_429_and_exempts_health() {
     })
     .await;
 
-    let (status, headers, _) = send(&app, "GET", "/v1/info", None, &[]).await;
+    let (status, headers, _) = send(&app, "GET", "/api/v1/info", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers.get("x-ratelimit-limit").unwrap(), "1");
     assert_eq!(headers.get("x-ratelimit-remaining").unwrap(), "0");
 
-    let (status, headers, body) = send(&app, "GET", "/v1/info", None, &[]).await;
+    let (status, headers, body) = send(&app, "GET", "/api/v1/info", None, &[]).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(headers.get("retry-after").is_some());
     assert_eq!(headers.get("x-ratelimit-limit").unwrap(), "1");
@@ -1488,7 +1515,7 @@ async fn rate_limiting_returns_429_and_exempts_health() {
     assert_eq!(json_body(&body)["status"], "ok");
 
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let (status, headers, _) = send(&app, "GET", "/v1/info", None, &[]).await;
+    let (status, headers, _) = send(&app, "GET", "/api/v1/info", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(headers.get("x-ratelimit-remaining").is_some());
 }
@@ -1511,7 +1538,7 @@ async fn body_size_limits_are_applied_per_endpoint() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": big_description})),
         &[],
     )
@@ -1522,7 +1549,7 @@ async fn body_size_limits_are_applied_per_endpoint() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "ok"})),
         &[],
     )
@@ -1537,7 +1564,7 @@ async fn body_size_limits_are_applied_per_endpoint() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": format!("description:{}", "y".repeat(80))})),
         &[],
     )
@@ -1548,7 +1575,7 @@ async fn body_size_limits_are_applied_per_endpoint() {
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/config",
+        "/api/v1/config",
         Some(json!({"set": {"default.project": "z".repeat(80)}})),
         &[],
     )
@@ -1560,7 +1587,7 @@ async fn body_size_limits_are_applied_per_endpoint() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/import",
+        "/api/v1/import",
         Some(json!([{"description": "i".repeat(120), "status": "pending"}])),
         &[],
     )
@@ -1575,7 +1602,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
     let (status, headers, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Audited task"})),
         &[("x-request-id", "audit-test-1")],
     )
@@ -1591,7 +1618,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
     let (status, headers, _) = send(
         &app,
         "PATCH",
-        "/v1/tasks/1",
+        "/api/v1/tasks/1",
         Some(json!({"set": {"project": "Audit"}})),
         &[("if-match", headers.get("etag").unwrap().to_str().unwrap())],
     )
@@ -1608,7 +1635,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
         "{generated_request_id}"
     );
 
-    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=10", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/audit?limit=10", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let audit = json_body(&body);
     let entries = audit["entries"].as_array().expect("entries");
@@ -1618,7 +1645,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
         .find(|entry| entry["request_id"] == "audit-test-1")
         .expect("first audit entry");
     assert_eq!(second["method"], "POST");
-    assert_eq!(second["path"], "/v1/tasks");
+    assert_eq!(second["path"], "/api/v1/tasks");
     assert_eq!(second["status"], 201);
     assert!(second["timestamp"].as_str().is_some());
     let first = entries
@@ -1626,7 +1653,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
         .find(|entry| entry["request_id"] == generated_request_id)
         .expect("second audit entry");
     assert_eq!(first["method"], "PATCH");
-    assert_eq!(first["path"], "/v1/tasks/1");
+    assert_eq!(first["path"], "/api/v1/tasks/1");
     assert_eq!(first["status"], 200);
 
     let (status, _, body) = send(&app, "GET", "/health", None, &[]).await;
@@ -1635,7 +1662,7 @@ async fn audit_log_request_ids_health_and_metrics_are_exposed() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
-    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/metrics", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let metrics = json_body(&body);
     assert!(metrics["requests_total"].as_u64().unwrap() >= 4);
@@ -1664,7 +1691,7 @@ async fn load_test_concurrent_mixed_requests() {
             let (status, _, body) = send(
                 &app,
                 "POST",
-                "/v1/tasks",
+                "/api/v1/tasks",
                 Some(json!({"description": format!("Load {i}"), "project": "Load"})),
                 &[],
             )
@@ -1687,7 +1714,7 @@ async fn load_test_concurrent_mixed_requests() {
             let (status, _, body) = send(
                 &app,
                 "QUERY",
-                "/v1/tasks",
+                "/api/v1/tasks",
                 Some(json!({"filter": "project:Load", "limit": 100})),
                 &[],
             )
@@ -1699,7 +1726,7 @@ async fn load_test_concurrent_mixed_requests() {
     for handle in read_handles {
         handle.await.expect("join load read");
     }
-    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=100", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/audit?limit=100", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["entries"].as_array().unwrap().len(), 40);
 }
@@ -1734,14 +1761,14 @@ async fn hook_timeout_aborts_mutation() {
         ..Default::default()
     })
     .await;
-    let (status, headers, _) = send(&app, "GET", "/v1/config", None, &[]).await;
+    let (status, headers, _) = send(&app, "GET", "/api/v1/config", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
     let location = format!("{}", dir.display());
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/config",
+        "/api/v1/config",
         Some(json!({"set": {"hooks.location": location}})),
         &[("if-match", &etag)],
     )
@@ -1752,7 +1779,7 @@ async fn hook_timeout_aborts_mutation() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Should not be created"})),
         &[],
     )
@@ -1774,7 +1801,7 @@ async fn hook_timeout_aborts_mutation() {
         "{problem}"
     );
 
-    let (status, _, body) = send(&app, "GET", "/v1/tasks", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/tasks", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["total"], 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1794,7 +1821,7 @@ async fn audit_log_retention_filters_and_pagination() {
         let (status, _, body) = send(
             &app,
             "POST",
-            "/v1/tasks",
+            "/api/v1/tasks",
             Some(json!({"description": format!("Audit {i}")})),
             &[("x-request-id", &request_id)],
         )
@@ -1806,7 +1833,7 @@ async fn audit_log_retention_filters_and_pagination() {
             String::from_utf8_lossy(&body)
         );
     }
-    let (status, _, body) = send(&app, "GET", "/v1/audit?limit=10", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/audit?limit=10", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let audit = json_body(&body);
     assert_eq!(audit["total"], 3);
@@ -1821,7 +1848,7 @@ async fn audit_log_retention_filters_and_pagination() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/audit?limit=1&offset=1&method=post&status=201&path=%2Fv1%2Ftasks",
+        "/api/v1/audit?limit=1&offset=1&method=post&status=201&path=%2Fapi%2Fv1%2Ftasks",
         None,
         &[],
     )
@@ -1835,7 +1862,7 @@ async fn audit_log_retention_filters_and_pagination() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/audit?request_id=audit-r4&since=2000-01-01T00%3A00%3A00Z&until=2999-01-01T00%3A00%3A00Z",
+        "/api/v1/audit?request_id=audit-r4&since=2000-01-01T00%3A00%3A00Z&until=2999-01-01T00%3A00%3A00Z",
         None,
         &[],
     )
@@ -1848,7 +1875,7 @@ async fn audit_log_retention_filters_and_pagination() {
     let (status, _, body) = send(
         &app,
         "GET",
-        "/v1/audit?until=2000-01-01T00%3A00%3A00Z",
+        "/api/v1/audit?until=2000-01-01T00%3A00%3A00Z",
         None,
         &[],
     )
@@ -1856,10 +1883,10 @@ async fn audit_log_retention_filters_and_pagination() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["total"], 0);
 
-    let (status, _, body) = send(&app, "GET", "/v1/audit?status=999", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/audit?status=999", None, &[]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(json_body(&body)["code"], "validation_failed");
-    let (status, _, _) = send(&app, "GET", "/v1/audit?since=not-a-time", None, &[]).await;
+    let (status, _, _) = send(&app, "GET", "/api/v1/audit?since=not-a-time", None, &[]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -1890,14 +1917,14 @@ async fn request_timeout_returns_504_and_lets_transaction_finish() {
         ..Default::default()
     })
     .await;
-    let (status, headers, _) = send(&app, "GET", "/v1/config", None, &[]).await;
+    let (status, headers, _) = send(&app, "GET", "/api/v1/config", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
     let location = format!("{}", dir.display());
     let (status, _, body) = send(
         &app,
         "PATCH",
-        "/v1/config",
+        "/api/v1/config",
         Some(json!({"set": {"hooks.location": location}})),
         &[("if-match", &etag)],
     )
@@ -1908,7 +1935,7 @@ async fn request_timeout_returns_504_and_lets_transaction_finish() {
     let (status, _, body) = send(
         &app,
         "POST",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"description": "Slow hook task"})),
         &[],
     )
@@ -1924,7 +1951,7 @@ async fn request_timeout_returns_504_and_lets_transaction_finish() {
     assert_eq!(problem["code"], "gateway_timeout");
 
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let (status, _, body) = send(&app, "GET", "/v1/tasks", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/tasks", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         json_body(&body)["total"],
@@ -1932,7 +1959,7 @@ async fn request_timeout_returns_504_and_lets_transaction_finish() {
         "timed-out mutation should complete in the background"
     );
 
-    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/metrics", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let metrics = json_body(&body);
     assert!(metrics["in_flight"].as_u64().unwrap() >= 1);
@@ -1960,7 +1987,7 @@ async fn soak_test_sustained_mixed_workload() {
                 let (status, headers, body) = send(
                     &app,
                     "POST",
-                    "/v1/tasks",
+                    "/api/v1/tasks",
                     Some(json!({"description": description, "project": "Soak"})),
                     &[],
                 )
@@ -1978,7 +2005,7 @@ async fn soak_test_sustained_mixed_workload() {
                 let (status, _, body) = send(
                     &app,
                     "QUERY",
-                    "/v1/count",
+                    "/api/v1/count",
                     Some(json!({"filter": "project:Soak"})),
                     &[],
                 )
@@ -1989,7 +2016,7 @@ async fn soak_test_sustained_mixed_workload() {
                 let (status, headers, body) = send(
                     &app,
                     "PATCH",
-                    &format!("/v1/tasks/{uuid}"),
+                    &format!("/api/v1/tasks/{uuid}"),
                     Some(json!({"set": {"priority": "M"}})),
                     &[("if-match", &etag)],
                 )
@@ -2000,7 +2027,7 @@ async fn soak_test_sustained_mixed_workload() {
                 let (status, _, body) = send(
                     &app,
                     "POST",
-                    &format!("/v1/tasks/{uuid}/complete"),
+                    &format!("/api/v1/tasks/{uuid}/complete"),
                     None,
                     &[("if-match", &etag)],
                 )
@@ -2016,7 +2043,7 @@ async fn soak_test_sustained_mixed_workload() {
     let (status, _, body) = send(
         &app,
         "QUERY",
-        "/v1/tasks",
+        "/api/v1/tasks",
         Some(json!({"filter": "project:Soak status:completed", "limit": 500})),
         &[],
     )
@@ -2027,7 +2054,7 @@ async fn soak_test_sustained_mixed_workload() {
     let expected_mutations = (expected * 3) as u64;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let (status, _, body) = send(&app, "GET", "/v1/audit?limit=1", None, &[]).await;
+        let (status, _, body) = send(&app, "GET", "/api/v1/audit?limit=1", None, &[]).await;
         assert_eq!(status, StatusCode::OK);
         let total = json_body(&body)["total"].as_u64().unwrap();
         if total >= expected_mutations || std::time::Instant::now() >= deadline {
@@ -2036,7 +2063,7 @@ async fn soak_test_sustained_mixed_workload() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let (status, _, body) = send(&app, "GET", "/v1/metrics", None, &[]).await;
+    let (status, _, body) = send(&app, "GET", "/api/v1/metrics", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let metrics = json_body(&body);
     assert!(metrics["mutations_total"].as_u64().unwrap() >= expected_mutations);
@@ -2056,7 +2083,7 @@ async fn cors_preflight_and_headers_follow_configured_origin() {
     let (status, headers, _) = send(
         &app,
         "OPTIONS",
-        "/v1/tasks",
+        "/api/v1/tasks",
         None,
         &[
             ("origin", "https://ui.example.com"),
@@ -2093,7 +2120,7 @@ async fn cors_preflight_and_headers_follow_configured_origin() {
     let (status, headers, _) = send(
         &app,
         "GET",
-        "/v1/info",
+        "/api/v1/info",
         None,
         &[("origin", "https://ui.example.com")],
     )
@@ -2116,7 +2143,7 @@ async fn cors_preflight_and_headers_follow_configured_origin() {
     let (status, headers, _) = send(
         &app,
         "GET",
-        "/v1/info",
+        "/api/v1/info",
         None,
         &[("origin", "https://other.example.com")],
     )

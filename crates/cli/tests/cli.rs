@@ -1473,7 +1473,7 @@ print(json.dumps(modified))
         }
     ]);
     let client = reqwest::Client::new();
-    let mut import_url = reqwest::Url::parse(&format!("{url}/v1/import")).expect("parse url");
+    let mut import_url = reqwest::Url::parse(&format!("{url}/api/v1/import")).expect("parse url");
     import_url
         .query_pairs_mut()
         .append_pair("rc", &format!("hooks.location={}", hooks.path.display()));
@@ -1605,7 +1605,7 @@ fn cli_reports_friendly_error_when_server_is_unreachable() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(&format!(
-            "Unable to connect to the Taskpacifist server at {url}/v1."
+            "Unable to connect to the Taskpacifist server at {url}/api/v1."
         )),
         "{stderr}"
     );

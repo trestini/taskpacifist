@@ -93,7 +93,7 @@ pub fn app(state: crate::state::AppState) -> Router {
     ));
     Router::new()
         .route("/health", get(health_handler))
-        .nest("/v1", api)
+        .nest("/api/v1", api)
         .with_state(state.clone())
         .layer(middleware::from_fn(hook_feedback_middleware))
         .layer(middleware::from_fn_with_state(
@@ -293,7 +293,7 @@ async fn observability_middleware(
     let idempotent_replay = response.headers().contains_key("idempotent-replayed");
     if state.hardening.audit_enabled
         && is_mutation
-        && !path.starts_with("/v1/hooks/")
+        && !path.starts_with("/api/v1/hooks/")
         && !idempotent_replay
         && let Some(profile) = auth_profile
     {
@@ -1024,7 +1024,7 @@ async fn tasks_collection(
             let mut response = json_response(StatusCode::OK, &result, None);
             if let Some(cursor) = &result.next_cursor {
                 let limit = query.limit.unwrap_or(query::DEFAULT_LIMIT);
-                let link = format!("</v1/tasks?cursor={cursor}&limit={limit}>; rel=\"next\"");
+                let link = format!("</api/v1/tasks?cursor={cursor}&limit={limit}>; rel=\"next\"");
                 if let Ok(value) = header::HeaderValue::from_str(&link) {
                     response.headers_mut().insert(header::LINK, value);
                 }
@@ -1192,7 +1192,8 @@ async fn tasks_collection(
             .await?;
             let mut response =
                 json_response(StatusCode::CREATED, &api_task, Some(&task_etag(&task)));
-            if let Ok(location) = header::HeaderValue::from_str(&format!("/v1/tasks/{}", task.uuid))
+            if let Ok(location) =
+                header::HeaderValue::from_str(&format!("/api/v1/tasks/{}", task.uuid))
             {
                 response.headers_mut().insert(header::LOCATION, location);
             }
@@ -3690,7 +3691,7 @@ async fn duplicate_task(
     )
     .await?;
     let mut response = json_response(StatusCode::CREATED, &api_task, Some(&task_etag(&copy)));
-    if let Ok(location) = header::HeaderValue::from_str(&format!("/v1/tasks/{}", copy.uuid)) {
+    if let Ok(location) = header::HeaderValue::from_str(&format!("/api/v1/tasks/{}", copy.uuid)) {
         response.headers_mut().insert(header::LOCATION, location);
     }
     Ok(response)

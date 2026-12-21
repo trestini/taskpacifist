@@ -115,10 +115,11 @@ impl ApiClient {
         let raw = std::env::var("TASKPACIFIST_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
         let trimmed = raw.trim().trim_end_matches('/');
-        let base = if trimmed.ends_with("/v1") {
+        let base = if trimmed.ends_with("/api/v1") {
             trimmed.to_string()
         } else {
-            format!("{trimmed}/v1")
+            let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+            format!("{root}/api/v1")
         };
         let token = std::env::var("TASKPACIFIST_TOKEN")
             .ok()

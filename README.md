@@ -71,10 +71,10 @@ Server environment variables:
 | `TASKPACIFIST_TOKENS` | unset | Comma list of `token:profile` pairs |
 | `TASKPACIFIST_TIMEZONE` | `UTC` | Default IANA time zone |
 | `TASKPACIFIST_MAX_BODY_BYTES` | `16777216` | Global request body cap |
-| `TASKPACIFIST_MAX_TASK_BYTES` | `1048576` | Body cap for `/v1/tasks` and task action routes |
-| `TASKPACIFIST_MAX_IMPORT_BYTES` | `max_body` | Body cap for `/v1/import` |
+| `TASKPACIFIST_MAX_TASK_BYTES` | `1048576` | Body cap for `/api/v1/tasks` and task action routes |
+| `TASKPACIFIST_MAX_IMPORT_BYTES` | `max_body` | Body cap for `/api/v1/import` |
 | `TASKPACIFIST_MAX_QUERY_BYTES` | `1048576` | Body cap for QUERY and other routes |
-| `TASKPACIFIST_MAX_CONFIG_BYTES` | `262144` | Body cap for `/v1/config` |
+| `TASKPACIFIST_MAX_CONFIG_BYTES` | `262144` | Body cap for `/api/v1/config` |
 | `TASKPACIFIST_RATE_LIMIT_RPS` | `100` | Per-principal token refill rate (`0` disables rate limiting) |
 | `TASKPACIFIST_RATE_LIMIT_BURST` | `200` | Per-principal token bucket size |
 | `TASKPACIFIST_AUDIT` | `on` | Persist mutating requests to the audit log |
@@ -92,7 +92,7 @@ CLI environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TASKPACIFIST_URL` | `http://127.0.0.1:8080` | Server URL (`/v1` is appended when missing) |
+| `TASKPACIFIST_URL` | `http://127.0.0.1:8080` | Server URL (`/api/v1` is appended when missing) |
 | `TASKPACIFIST_TOKEN` | unset | Bearer token sent to the server |
 
 If no tokens are configured on the server, authentication is disabled and
@@ -167,30 +167,30 @@ column modifiers (for example `due.countdown`, `project.parent`,
 
 ## Implemented API
 
-- `GET /v1/info`
-- `GET /v1/config`, `PATCH /v1/config` (with per-request `rc=key=value` overrides)
-- `POST /v1/tasks`, `GET|PATCH|DELETE /v1/tasks/{id}` with ETag / `If-Match` /
+- `GET /api/v1/info`
+- `GET /api/v1/config`, `PATCH /api/v1/config` (with per-request `rc=key=value` overrides)
+- `POST /api/v1/tasks`, `GET|PATCH|DELETE /api/v1/tasks/{id}` with ETag / `If-Match` /
   `If-None-Match`
-- `POST /v1/tasks/{id}/complete`, `/start`, `/stop`
-- `GET /v1/tasks` and `QUERY /v1/tasks` (Taskwarrior filter syntax or structured
+- `POST /api/v1/tasks/{id}/complete`, `/start`, `/stop`
+- `GET /api/v1/tasks` and `QUERY /api/v1/tasks` (Taskwarrior filter syntax or structured
   JSON filter expressions, reports `list`/`next`/`ready`/`waiting`, sorting,
   cursor pagination)
-- `QUERY /v1/count`
-- `QUERY /v1/export` (Taskwarrior JSON or NDJSON), `POST /v1/import`
-- `POST /v1/tasks/actions` — bulk complete/delete/start/stop/purge/modify/
+- `QUERY /api/v1/count`
+- `QUERY /api/v1/export` (Taskwarrior JSON or NDJSON), `POST /api/v1/import`
+- `POST /api/v1/tasks/actions` — bulk complete/delete/start/stop/purge/modify/
   annotate/denotate/duplicate with atomic (default) or best-effort execution
-- `POST /v1/tasks/{id}/duplicate`, `POST /v1/tasks/{id}/purge`
-- `POST /v1/tasks/{id}/annotations`, `DELETE /v1/tasks/{id}/annotations/{index}`
-- `GET /v1/undo`, `POST /v1/undo` — snapshot-based undo journal for task
+- `POST /api/v1/tasks/{id}/duplicate`, `POST /api/v1/tasks/{id}/purge`
+- `POST /api/v1/tasks/{id}/annotations`, `DELETE /api/v1/tasks/{id}/annotations/{index}`
+- `GET /api/v1/undo`, `POST /api/v1/undo` — snapshot-based undo journal for task
   mutations (add, modify, complete, delete, start, stop, annotate, denotate,
   duplicate, purge, import and bulk actions)
-- `GET /v1/stats`, `GET /v1/summary`, `GET /v1/history` (`period` and
-  `filter`), `GET /v1/timesheet`, `GET /v1/calendar`, `GET /v1/burndown`
+- `GET /api/v1/stats`, `GET /api/v1/summary`, `GET /api/v1/history` (`period` and
+  `filter`), `GET /api/v1/timesheet`, `GET /api/v1/calendar`, `GET /api/v1/burndown`
   (`period`, `cumulative` and `filter`)
-- `GET /v1/projects`, `GET /v1/tags`, `GET /v1/reports`
-- `GET/PUT/DELETE /v1/contexts`, `GET/PUT /v1/contexts/active`
-- `GET /health` (server root), `GET /v1/metrics`, `GET /v1/audit`
-- `POST /v1/hooks/launch`, `POST /v1/hooks/exit` (CLI hook sessions)
+- `GET /api/v1/projects`, `GET /api/v1/tags`, `GET /api/v1/reports`
+- `GET/PUT/DELETE /api/v1/contexts`, `GET/PUT /api/v1/contexts/active`
+- `GET /health` (server root), `GET /api/v1/metrics`, `GET /api/v1/audit`
+- `POST /api/v1/hooks/launch`, `POST /api/v1/hooks/exit` (CLI hook sessions)
 
 Urgency reads the standard Taskwarrior configuration keys (`urgency.*.coefficient`,
 `urgency.age.max`, `urgency.inherit`, `urgency.uda.*`, `urgency.user.project.*`,
@@ -231,7 +231,7 @@ are discovered directly in `hooks.location`, or in `<data.location>/hooks`
 event when its path contains `/<event>` (for example `on-add.01.py`). Events:
 
 - `on-launch` and `on-exit` wrap each `tp` invocation. The CLI opens a hook
-  session with `POST /v1/hooks/launch` and closes it with `POST /v1/hooks/exit`;
+  session with `POST /api/v1/hooks/launch` and closes it with `POST /api/v1/hooks/exit`;
   failure of a launch/modify/add hook aborts the invocation and skips `on-exit`.
 - `on-add` runs for new tasks (`add`, `log`, `duplicate`, `import` of new tasks,
   materialized recurrence children).
@@ -282,12 +282,12 @@ hook session. Sessions are pruned on launch/exit by age and by the
 - Mutating requests are recorded in a persistent `audit_log` table with a
   generated or propagated `X-Request-Id` (returned on every response), actor
   profile, timestamp, method, path and status, independent of the undo journal.
-  `GET /v1/audit?limit=N` lists entries for the authenticated profile; filters
+  `GET /api/v1/audit?limit=N` lists entries for the authenticated profile; filters
   (`method`, `path`, `status`, `request_id`, `since`, `until`) and `offset`
   pagination return a `total` count. Per-profile retention is capped by
   `TASKPACIFIST_AUDIT_MAX_ENTRIES`.
 - Structured request logs include request id, method, path, status, latency and
-  profile. `GET /v1/metrics` exposes request/error/rate-limit/mutation counters,
+  profile. `GET /api/v1/metrics` exposes request/error/rate-limit/mutation counters,
   active requests (`in_flight`), average/max latency and uptime; `GET /health`
   verifies database connectivity.
 - Requests exceeding `TASKPACIFIST_REQUEST_TIMEOUT_MS` return `504`

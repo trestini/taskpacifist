@@ -1,14 +1,62 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
+  pull_request:
+    types: [closed]
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+      - id: meta
+        name: Read and validate release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_section=1; next }
+            /^\[/ { in_section=0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/["[:space:]]/, "", $0)
+              sub(/^version=/, "", $0)
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          branch="${{ github.event.pull_request.head.ref }}"
+          expected="release/$version"
+          if [ "$branch" != "$expected" ]; then
+            echo "::error::release branch '$branch' does not match Cargo.toml version '$version' (expected '$expected')"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::tag $tag already exists"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +70,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
@@ -33,7 +83,7 @@ jobs:
           mkdir -p dist
           cp target/release/tp dist/
           cp README.md openapi.yaml dist/
-          archive="taskpacifist-${GITHUB_REF_NAME}-${{ matrix.platform }}.tar.gz"
+          archive="taskpacifist-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.tar.gz"
           tar -czf "$archive" -C dist .
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
@@ -42,7 +92,8 @@ jobs:
           path: ${{ env.ARCHIVE }}
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,4 +105,20 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" artifacts/*.tar.gz --repo "$GITHUB_REPOSITORY" --generate-notes --title "$GITHUB_REF_NAME"
+          TAG: ${{ needs.prepare.outputs.tag }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(printf '%s' "${PR_BODY:-}" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$PR_BODY" > release-notes.md
+            notes=(--notes-file release-notes.md)
+          else
+            notes=(--generate-notes)
+          fi
+          gh release create "$TAG" artifacts/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$MERGE_SHA" \
+            "${notes[@]}" \
+            --title "$TAG"

@@ -1,16 +1,17 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: ['release/**']
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   test:
+    if: github.event.action != 'closed'
     strategy:
       fail-fast: false
       matrix:
@@ -31,3 +32,46 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: Test
         run: cargo test --workspace --all-targets
+
+  update-release-pr:
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Append feature details to release PR body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          FEATURE_NUMBER: ${{ github.event.pull_request.number }}
+          FEATURE_TITLE: ${{ github.event.pull_request.title }}
+          FEATURE_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_json=$(gh pr list --head "$RELEASE_BRANCH" --base main --state open --json number,body --limit 1)
+          if [ "$(printf '%s' "$release_json" | jq 'length')" -eq 0 ]; then
+            echo "::error::no open release PR from $RELEASE_BRANCH to main"
+            exit 1
+          fi
+          number=$(printf '%s' "$release_json" | jq -r '.[0].number')
+          body=$(printf '%s' "$release_json" | jq -r '.[0].body // ""')
+          marker="<!-- feature-pr:$FEATURE_NUMBER -->"
+          if printf '%s' "$body" | grep -qF "$marker"; then
+            echo "release PR #$number already includes feature PR #$FEATURE_NUMBER"
+            exit 0
+          fi
+          tmp=$(mktemp)
+          if [ -n "$body" ]; then
+            printf '%s\n\n' "$body" > "$tmp"
+          else
+            : > "$tmp"
+          fi
+          printf '%s\n' "$marker" >> "$tmp"
+          printf '## %s (#%s)\n\n' "$FEATURE_TITLE" "$FEATURE_NUMBER" >> "$tmp"
+          if [ -n "$(printf '%s' "${FEATURE_BODY:-}" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$FEATURE_BODY" >> "$tmp"
+          fi
+          gh pr edit "$number" --body-file "$tmp" --repo "$GITHUB_REPOSITORY"
+          rm -f "$tmp"

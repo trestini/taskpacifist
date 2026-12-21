@@ -1,16 +1,17 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [closed]
+    branches: ['release/**']
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   test:
+    if: github.event.pull_request.merged == true
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +19,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

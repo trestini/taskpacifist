@@ -302,7 +302,7 @@ hook session. Sessions are pruned on launch/exit by age and by the
 ## CI, packaging and release
 
 - `.github/workflows/ci.yml` runs formatting, clippy and the workspace test
-  suite on Linux x86_64, Linux arm64 and macOS when a pull request targeting a
+  suite on Linux x86_64 and Linux arm64 when a pull request targeting a
   `release/*` branch is opened or updated. When such a pull request is merged,
   it appends the feature pull request details to the open draft release pull
   request body.

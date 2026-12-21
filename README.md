@@ -302,10 +302,13 @@ hook session. Sessions are pruned on launch/exit by age and by the
 ## CI, packaging and release
 
 - `.github/workflows/ci.yml` runs formatting, clippy and the workspace test
-  suite on Linux x86_64, Linux arm64 and macOS.
-- `.github/workflows/release.yml` builds the single release binary (`tp`) on
-  `v*` tags and attaches Linux x86_64, Linux arm64 and macOS arm64 archives to
-  the GitHub release.
+  suite on Linux x86_64, Linux arm64 and macOS when a pull request is merged
+  into a `release/*` branch.
+- `.github/workflows/release.yml` runs when a pull request from a `release/*`
+  branch is merged into `main`. It validates that the `Cargo.toml` workspace
+  version matches the release branch name, builds the single release binary
+  (`tp`), creates the `v<version>` tag at the merge commit and attaches Linux
+  x86_64, Linux arm64 and macOS arm64 archives to the GitHub release.
 - `Dockerfile` builds a minimal runtime image running `tp server`, exposing
   port `8080` with the database volume at `/data`:
 

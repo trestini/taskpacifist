@@ -124,11 +124,11 @@ impl HardeningConfig {
     }
 
     pub fn body_limit_for(&self, path: &str) -> usize {
-        if path == "/v1/import" {
+        if path == "/api/v1/import" {
             self.max_import_bytes
-        } else if path == "/v1/tasks" || path.starts_with("/v1/tasks/") {
+        } else if path == "/api/v1/tasks" || path.starts_with("/api/v1/tasks/") {
             self.max_task_bytes
-        } else if path == "/v1/config" {
+        } else if path == "/api/v1/config" {
             self.max_config_bytes
         } else {
             self.max_query_bytes

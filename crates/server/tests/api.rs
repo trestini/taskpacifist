@@ -2042,3 +2042,128 @@ async fn soak_test_sustained_mixed_workload() {
     assert!(metrics["mutations_total"].as_u64().unwrap() >= expected_mutations);
     assert!(metrics["requests_total"].as_u64().unwrap() >= expected_mutations);
 }
+
+#[tokio::test]
+async fn cors_preflight_and_headers_follow_configured_origin() {
+    let app = test_app_with_hardening(HardeningConfig {
+        cors_origin: Some("https://ui.example.com".to_string()),
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+
+    let (status, headers, _) = send(
+        &app,
+        "OPTIONS",
+        "/v1/tasks",
+        None,
+        &[
+            ("origin", "https://ui.example.com"),
+            ("access-control-request-method", "POST"),
+            (
+                "access-control-request-headers",
+                "authorization, content-type",
+            ),
+        ],
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("https://ui.example.com")
+    );
+    let allow_methods = headers
+        .get("access-control-allow-methods")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    assert!(allow_methods.contains("POST"), "{allow_methods}");
+    assert!(allow_methods.contains("QUERY"), "{allow_methods}");
+    let allow_headers = headers
+        .get("access-control-allow-headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("authorization"), "{allow_headers}");
+    assert!(allow_headers.contains("content-type"), "{allow_headers}");
+
+    let (status, headers, _) = send(
+        &app,
+        "GET",
+        "/v1/info",
+        None,
+        &[("origin", "https://ui.example.com")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("https://ui.example.com")
+    );
+    let exposed = headers
+        .get("access-control-expose-headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(exposed.contains("x-request-id"), "{exposed}");
+    assert!(exposed.contains("etag"), "{exposed}");
+
+    let (status, headers, _) = send(
+        &app,
+        "GET",
+        "/v1/info",
+        None,
+        &[("origin", "https://other.example.com")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn cors_wildcard_allows_any_origin_and_default_disables_cors() {
+    let wildcard_app = test_app_with_hardening(HardeningConfig {
+        cors_origin: Some("*, https://extra.example.com".to_string()),
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let (status, headers, _) = send(
+        &wildcard_app,
+        "GET",
+        "/health",
+        None,
+        &[("origin", "https://anything.example.com")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("*")
+    );
+
+    let default_app = test_app_with_hardening(HardeningConfig {
+        rate_limit_rps: 0.0,
+        rate_limit_burst: 0.0,
+        ..Default::default()
+    })
+    .await;
+    let (status, headers, _) = send(
+        &default_app,
+        "GET",
+        "/health",
+        None,
+        &[("origin", "https://anything.example.com")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("access-control-allow-origin").is_none());
+}

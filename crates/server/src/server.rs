@@ -109,6 +109,7 @@ pub async fn run_server(options: ServerOptions) -> Result<(), ServerError> {
         hook_timeout_ms = hardening.hook_timeout_ms,
         request_timeout_ms = hardening.request_timeout_ms,
         shutdown_timeout_secs = hardening.shutdown_timeout_secs,
+        cors_origin = hardening.cors_origin.as_deref().unwrap_or("disabled"),
         "hardening configuration loaded"
     );
     if let Some(backup_dir) = options.backup_dir.as_deref() {

@@ -29,6 +29,9 @@ info:
     - Every task carries a revision and an ETag. Direct edits use `If-Match` to
       prevent lost updates.
     - Creating mutations accept `Idempotency-Key` for safe retries.
+    - CORS is disabled by default and can be enabled with the
+      `TASKPACIFIST_CORS_ORIGIN` environment variable (`*`, a single origin, or
+      a comma-separated list of origins).
     - Taskwarrior hooks (`hooks=on`) run server-side on `on-add`/`on-modify`
       and, for CLI invocations, `on-launch`/`on-exit`. Hook feedback is returned
       in `X-Taskpacifist-Hook-Feedback` headers and hook aborts use problem code

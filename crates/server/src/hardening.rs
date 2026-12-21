@@ -20,6 +20,7 @@ pub struct HardeningConfig {
     pub audit_max_entries: usize,
     pub request_timeout_ms: u64,
     pub shutdown_timeout_secs: u64,
+    pub cors_origin: Option<String>,
 }
 
 impl Default for HardeningConfig {
@@ -39,6 +40,7 @@ impl Default for HardeningConfig {
             audit_max_entries: 10_000,
             request_timeout_ms: 60_000,
             shutdown_timeout_secs: 10,
+            cors_origin: None,
         }
     }
 }
@@ -114,6 +116,10 @@ impl HardeningConfig {
                 "TASKPACIFIST_SHUTDOWN_TIMEOUT_SECS",
                 defaults.shutdown_timeout_secs,
             ),
+            cors_origin: std::env::var("TASKPACIFIST_CORS_ORIGIN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
         }
     }
 
